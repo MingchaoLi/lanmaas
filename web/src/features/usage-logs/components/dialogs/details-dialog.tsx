@@ -93,6 +93,8 @@ import {
 import { USAGE_BILLING_PATH, type LogOtherData } from '../../types'
 import { ResponseModelDetails } from '../model-badge'
 import { PluginAuthorLink } from '../plugin-author-link'
+import { RelayDiagnostics } from '../relay-diagnostics'
+import { CapturedAnomalyPayload } from './captured-anomaly-payload'
 import { DetailRow, DetailSection } from './log-detail-layout'
 
 // Maps a channel-update changed-field token (as recorded by the backend audit)
@@ -925,6 +927,27 @@ export function DetailsDialog(props: DetailsDialogProps) {
             ) : null}
           </DetailSection>
         ) : null}
+
+        {props.isAdmin && other?.admin_info?.relay_attempts?.length ? (
+          <DetailSection label={t('Relay Diagnostics')}>
+            <RelayDiagnostics
+              key={props.log.request_id}
+              requestId={props.log.request_id}
+              attempts={other.admin_info.relay_attempts}
+              nodeName={other.admin_info.relay_diagnostic_node}
+              capture={other.admin_info.relay_diagnostic_capture}
+              omitted={other.admin_info.relay_omitted_exchanges}
+              isRoot={props.isRoot && props.open}
+            />
+          </DetailSection>
+        ) : null}
+
+        {props.open && props.isRoot && showTiming && props.log.request_id && (
+          <CapturedAnomalyPayload
+            key={props.log.request_id}
+            requestId={props.log.request_id}
+          />
+        )}
 
         {props.isRoot && other?.root_info ? (
           <DetailSection label={t('Root Diagnostics')}>

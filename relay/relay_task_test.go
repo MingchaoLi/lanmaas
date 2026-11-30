@@ -411,7 +411,7 @@ func TestSharedTaskBillingExpressionSelectionAndFrozenSettlement(t *testing.T) {
 
 // Issue #7478: task APIs answer 201 Created or 202 Accepted on submission.
 // Every 2xx must reach parseSubmitResponse; only other statuses are upstream
-// failures that keep the upstream status and body.
+// failures that keep the upstream status and private diagnostic error.
 func TestRelayTaskSubmitAcceptsAnySuccessfulUpstreamStatus(t *testing.T) {
 	service.InitHttpClient()
 	const source = `
@@ -458,7 +458,8 @@ export function parseTaskResult() { return {status:"SUCCESS"}; }
 				require.NotNil(t, taskErr)
 				assert.Equal(t, tc.wantCode, taskErr.Code)
 				assert.Equal(t, tc.status, taskErr.StatusCode)
-				assert.Contains(t, taskErr.Message, "upstream body")
+				assert.Equal(t, "Upstream request failed", taskErr.Message)
+				assert.ErrorContains(t, taskErr.Error, "upstream body")
 				assert.Nil(t, result)
 				return
 			}

@@ -12,10 +12,13 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
@@ -84,30 +87,59 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 	return claudeErr
 }
 
-func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) *types.NewAPIError {
+	return relayErrorHandler(ctx, nil, resp, showBodyWhenFail)
+}
+
+func RelayHTTPErrorHandler(c *gin.Context, resp *http.Response, showBodyWhenFail bool) *types.NewAPIError {
+	CaptureRelayUpstreamResponse(c, resp)
+	CaptureUpstreamRequestID(c, resp.Header)
+	return relayErrorHandler(c.Request.Context(), c, resp, showBodyWhenFail)
+}
+
+func relayErrorHandler(ctx context.Context, c *gin.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+	trustedXaiViolation := false
+	defer func() {
+		if trustedXaiViolation && newApiErr != nil {
+			newApiErr = WrapAsViolationFeeGrokCSAM(newApiErr)
+		}
+		if newApiErr != nil {
+			RecordRelayDiagnosticFailureContext(ctx, "upstream_response", newApiErr)
+		}
+	}()
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	if resp.Body == nil {
+		return
+	}
+	defer CloseResponseBodyGracefully(resp)
 
 	responseBody, err := io.ReadAll(resp.Body)
+	CaptureUpstreamRequestIDFromBody(c, responseBody)
 	if err != nil {
 		return
 	}
-	CloseResponseBodyGracefully(resp)
-	var errResponse dto.GeneralErrorResponse
-	responseBodyText := string(responseBody)
-	responseBodyPreview := common.LocalLogPreview(responseBodyText)
-	buildErrWithBody := func(message string) error {
+	if RelayUpstreamChannelType(ctx) == constant.ChannelTypeXai && resp.StatusCode >= 400 {
+		message := gjson.GetBytes(responseBody, "error.message").String()
 		if message == "" {
-			return fmt.Errorf("bad response status code %d, body: %s", resp.StatusCode, responseBodyText)
+			message = gjson.GetBytes(responseBody, "message").String()
 		}
-		return fmt.Errorf("bad response status code %d, message: %s, body: %s", resp.StatusCode, message, responseBodyText)
+		trustedXaiViolation = strings.Contains(message, CSAMViolationMarker) || strings.Contains(message, ContentViolatesUsageMarker)
+	}
+	var errResponse dto.GeneralErrorResponse
+	if state := relayDiagnosticsFromContext(ctx); state != nil {
+		state.mu.Lock()
+		if state.current != nil {
+			state.current.failureDetail = redactRelayEvidence(string(responseBody[:min(len(responseBody), 4096)]), state.current.secrets)
+		}
+		state.mu.Unlock()
 	}
 
 	err = common.Unmarshal(responseBody, &errResponse)
 	if err != nil {
 		if showBodyWhenFail {
-			newApiErr.Err = buildErrWithBody("")
+			newApiErr.Err = fmt.Errorf("upstream request failed with status %d", resp.StatusCode)
 		} else {
-			logger.LogError(ctx, common.LogText("bad response status code %d, body: %s", resp.StatusCode, responseBodyPreview))
+			logger.LogError(ctx, common.LogText("bad response status code %d", resp.StatusCode))
 			newApiErr.Err = fmt.Errorf("bad response status code %d", resp.StatusCode)
 		}
 		return
@@ -117,9 +149,18 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		// General format error (OpenAI, Anthropic, Gemini, etc.)
 		oaiError := errResponse.TryToOpenAIError()
 		if oaiError != nil {
+			oaiError.Message = "Upstream request failed"
+			oaiError.Param = ""
+			oaiError.Metadata = nil
+			oaiError.Type = relayPublicErrorCode(oaiError.Type)
+			if code, ok := oaiError.Code.(string); ok {
+				oaiError.Code = relayPublicErrorCode(code)
+			} else {
+				oaiError.Code = "upstream_error"
+			}
 			newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
 			if showBodyWhenFail {
-				newApiErr.Err = buildErrWithBody(newApiErr.Error())
+				newApiErr.Err = fmt.Errorf("upstream request failed with status %d", resp.StatusCode)
 			}
 			return
 		}
@@ -127,12 +168,12 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	message := errResponse.ToMessage()
 	if message == "" {
 		// The body parsed as JSON but carried no usable error message; log the
-		// raw body so the upstream failure remains diagnosable.
-		logger.LogError(ctx, common.LogText("bad response status code %d with empty error message, body: %s", resp.StatusCode, responseBodyPreview))
+		// classification only; raw data belongs exclusively to the evidence store.
+		logger.LogError(ctx, common.LogText("bad response status code %d with empty error message", resp.StatusCode))
 	}
-	newApiErr = types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	newApiErr = types.NewOpenAIError(errors.New("Upstream request failed"), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 	if showBodyWhenFail {
-		newApiErr.Err = buildErrWithBody(newApiErr.Error())
+		newApiErr.Err = fmt.Errorf("upstream request failed with status %d", resp.StatusCode)
 	}
 	return
 }
@@ -194,23 +235,18 @@ func parseStatusCodeMappingValue(value any) (int, bool) {
 func TaskErrorWrapperLocal(err error, code string, statusCode int) *taskdto.TaskError {
 	openaiErr := TaskErrorWrapper(err, code, statusCode)
 	openaiErr.LocalError = true
+	openaiErr.Message = common.MaskSensitiveInfo(err.Error())
 	return openaiErr
 }
 
-// TaskErrorWrapper masks the upstream addresses of the task channel in network
-// errors; see common.MaskSensitiveInfo.
+// TaskErrorWrapper keeps upstream details private for diagnostic capture. Public
+// task failures expose a stable summary; locally authored validation messages
+// are handled separately by TaskErrorWrapperLocal.
 func TaskErrorWrapper(err error, code string, statusCode int, upstreamURLs ...string) *taskdto.TaskError {
-	text := err.Error()
-	lowerText := strings.ToLower(text)
-	if strings.Contains(lowerText, "post") || strings.Contains(lowerText, "dial") || strings.Contains(lowerText, "http") {
-		common.SysLog(common.LogText("error: %s", text))
-		//text = "请求上游地址失败"
-		text = common.MaskSensitiveInfo(text, upstreamURLs...)
-	}
 	//避免暴露内部错误
 	taskError := &taskdto.TaskError{
 		Code:       code,
-		Message:    text,
+		Message:    "Upstream request failed",
 		StatusCode: statusCode,
 		Error:      err,
 	}

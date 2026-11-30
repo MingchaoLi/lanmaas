@@ -691,7 +691,7 @@ func (a *TaskAdaptor) hookFetcher(baseURL, proxy string) pluginruntime.Fetcher {
 			req.Header.Set(name, value)
 		}
 		started := time.Now()
-		resp, err := noRedirects.Do(req)
+		resp, err := service.RelayHTTPClientForContext(ctx, &noRedirects).Do(req)
 		if err != nil {
 			logger.LogDebug(ctx, "task_plugin subsystem=fetch event=failed plugin=%q hook=%q method=%q host=%q reason=transport_error elapsed_ms=%d",
 				a.plugin.Meta.Key, request.Hook, request.Method, req.URL.Host, time.Since(started).Milliseconds())

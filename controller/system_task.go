@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -32,6 +33,64 @@ func CreateLogCleanupSystemTask(c *gin.Context) {
 		"message": "",
 		"data":    task.ToResponse(),
 	})
+}
+
+func CreateDashboardTokenBackfillSystemTask(c *gin.Context) {
+	var req service.DashboardTokenRebuildRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid dashboard token backfill request"})
+		return
+	}
+	task, created, err := service.StartDashboardTokenRebuild(c.Request.Context(), req)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !created {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "message": "a dashboard token backfill is already active", "data": task.ToResponse()})
+		return
+	}
+	common.ApiSuccess(c, task.ToResponse())
+}
+
+func CreateReconciliationTokenBackfillSystemTask(c *gin.Context) {
+	var request service.ReconciliationTokenBackfillRequest
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid reconciliation token backfill request"})
+		return
+	}
+	task, created, err := service.StartReconciliationTokenBackfill(request)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !created {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "message": "a reconciliation token backfill is already active", "data": task.ToResponse()})
+		return
+	}
+	common.ApiSuccess(c, task.ToResponse())
+}
+
+func CreateHistoryRebuildSystemTask(c *gin.Context) {
+	var request service.ReconciliationTokenBackfillRequest
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid history rebuild request"})
+		return
+	}
+	task, created, err := service.StartHistoryRebuild(c.Request.Context(), request)
+	if errors.Is(err, service.ErrDedicatedHistoryWorkerRequired) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !created {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "message": "a history rebuild is already active", "data": task.ToResponse()})
+		return
+	}
+	common.ApiSuccess(c, task.ToResponse())
 }
 
 func GetCurrentSystemTask(c *gin.Context) {

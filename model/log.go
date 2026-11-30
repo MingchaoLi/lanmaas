@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"math"
 	"strings"
 	"time"
 
@@ -386,17 +387,26 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
 	if common.DataExportEnabled {
+		var tokenMetadata tokenStatisticsMetadata
+		if otherStr != "" {
+			tokenMetadata = dashboardMetadataFromLogOther(other)
+		}
+		stats := calculateTokenStatistics(params.PromptTokens, params.CompletionTokens, tokenMetadata)
+		rawOutput := max(params.CompletionTokens, 0)
+		rawTokens := min(max(params.PromptTokens, 0), math.MaxInt-rawOutput) + rawOutput
 		LogQuotaData(QuotaDataLogParams{
-			UserID:    userId,
-			Username:  username,
-			ModelName: params.ModelName,
-			Quota:     params.Quota,
-			CreatedAt: createdAt,
-			TokenUsed: params.PromptTokens + params.CompletionTokens,
-			UseGroup:  params.Group,
-			TokenID:   params.TokenId,
-			ChannelID: params.ChannelId,
-			NodeName:  common.NodeName,
+			UserID:            userId,
+			Username:          username,
+			ModelName:         params.ModelName,
+			Quota:             params.Quota,
+			CreatedAt:         createdAt,
+			TokenUsed:         int(min(stats.Total, math.MaxInt)),
+			TokenUsageVersion: stats.Version,
+			RawTokenUsed:      &rawTokens,
+			UseGroup:          params.Group,
+			TokenID:           params.TokenId,
+			ChannelID:         params.ChannelId,
+			NodeName:          common.NodeName,
 		})
 	}
 }
@@ -450,16 +460,21 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		if nodeName == "" {
 			nodeName = common.NodeName
 		}
+		stats := calculateTokenStatistics(log.PromptTokens, log.CompletionTokens, dashboardMetadataFromLogOther(other))
+		rawTokens := log.PromptTokens + log.CompletionTokens
 		LogQuotaData(QuotaDataLogParams{
-			UserID:    params.UserId,
-			Username:  username,
-			ModelName: params.ModelName,
-			Quota:     params.Quota,
-			CreatedAt: createdAt,
-			UseGroup:  params.Group,
-			TokenID:   params.TokenId,
-			ChannelID: params.ChannelId,
-			NodeName:  nodeName,
+			UserID:            params.UserId,
+			Username:          username,
+			ModelName:         params.ModelName,
+			Quota:             params.Quota,
+			CreatedAt:         createdAt,
+			TokenUsed:         int(min(stats.Total, math.MaxInt)),
+			TokenUsageVersion: stats.Version,
+			RawTokenUsed:      &rawTokens,
+			UseGroup:          params.Group,
+			TokenID:           params.TokenId,
+			ChannelID:         params.ChannelId,
+			NodeName:          nodeName,
 		})
 	}
 }
@@ -467,16 +482,17 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 // LogFilter is the usage-log search shared by the log list and the log export.
 // Username and Channel are administrator filters.
 type LogFilter struct {
-	Type              int
-	StartTimestamp    int64
-	EndTimestamp      int64
-	ModelName         string
-	Username          string
-	TokenName         string
-	Channel           int
-	Group             string
-	RequestId         string
-	UpstreamRequestId string
+	Type                   int
+	StartTimestamp         int64
+	EndTimestamp           int64
+	ModelName              string
+	Username               string
+	TokenName              string
+	Channel                int
+	Group                  string
+	RequestId              string
+	UpstreamRequestId      string
+	UpstreamUsageIssueOnly bool
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -511,23 +527,58 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.Group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
 	}
+	if f.UpstreamUsageIssueOnly {
+		// The log writer serializes this fixed key literally. Filter SQL rows
+		// before checking the exact JSON path in Go, which also handles legacy
+		// rows containing malformed JSON on drivers without a safe JSON cast.
+		condition, pattern, err := buildLogLikeCondition("logs.other", `%"upstream_usage_issue"%`)
+		if err != nil {
+			return nil, err
+		}
+		tx = tx.Where(condition, pattern)
+	}
 	return tx, nil
 }
 
-func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
-	if err != nil {
-		return nil, 0, err
+func hasUpstreamUsageIssue(other string) bool {
+	var metadata struct {
+		AdminInfo struct {
+			UpstreamUsageIssue struct {
+				Protocol string `json:"protocol"`
+				Code     string `json:"code"`
+			} `json:"upstream_usage_issue"`
+		} `json:"admin_info"`
 	}
-	err = tx.Model(&Log{}).Count(&total).Error
-	if err != nil {
-		return nil, 0, err
-	}
+	return common.UnmarshalJsonStr(other, &metadata) == nil &&
+		metadata.AdminInfo.UpstreamUsageIssue.Protocol != "" && metadata.AdminInfo.UpstreamUsageIssue.Code != ""
+}
+
+func GetAllLogs(ctx context.Context, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
 	order := "logs.created_at desc, logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	if filter.UpstreamUsageIssueOnly {
+		logs = make([]*Log, 0)
+		err = streamUpstreamUsageIssues(ctx, filter, func(log *Log) error {
+			if total >= int64(startIdx) && len(logs) < num {
+				logs = append(logs, log)
+			}
+			total++
+			return nil
+		})
+	} else {
+		var tx *gorm.DB
+		tx, err = filter.apply(LOG_DB.WithContext(ctx))
+		if err != nil {
+			return nil, 0, err
+		}
+		err = tx.Model(&Log{}).Count(&total).Error
+		if err != nil {
+			return nil, 0, err
+		}
+		err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -562,7 +613,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 			}
 		} else {
 			// Bulk query channels from DB
-			if err = DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
+			if err = DB.WithContext(ctx).Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
 				return logs, total, err
 			}
 		}
@@ -576,6 +627,37 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	}
 
 	return logs, total, err
+}
+
+func streamUpstreamUsageIssues(ctx context.Context, filter LogFilter, emit func(*Log) error) error {
+	const scanWindowSeconds = 3600
+	start := filter.StartTimestamp
+	for end := filter.EndTimestamp; end >= start; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Disjoint ranges retain newest-first ordering and let the log DB
+		// release the connection between indexed time windows.
+		filter.StartTimestamp = max(start, end-scanWindowSeconds+1)
+		filter.EndTimestamp = end
+		tx, err := filter.apply(LOG_DB.WithContext(ctx))
+		if err != nil {
+			return err
+		}
+		if err := streamLogs(tx, "logs.created_at desc, logs.id desc", func(log *Log) error {
+			if hasUpstreamUsageIssue(log.Other) {
+				return emit(log)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if filter.StartTimestamp == start {
+			break
+		}
+		end = filter.StartTimestamp - 1
+	}
+	return ctx.Err()
 }
 
 const logSearchCountLimit = 10000
@@ -608,16 +690,21 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 // administrator with role sees it. Rows are read one at a time, so an export
 // never holds the whole result in memory.
 func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx))
-	if err != nil {
-		return err
-	}
 	visibility := logOtherVisibilityAdmin
 	if role >= common.RoleRootUser {
 		visibility = logOtherVisibilityRoot
 	}
+	if filter.UpstreamUsageIssueOnly {
+		return streamUpstreamUsageIssues(ctx, filter, func(log *Log) error {
+			// Channel IDs come from the log. Avoid nested channel queries while
+			// holding the only connection of a shared log/main database.
+			log.appendTokenStatistics()
+			log.Other = formatLogOtherJSON(log.Other, visibility)
+			return fn(log)
+		})
+	}
 	channelNames := make(map[int]string)
-	return streamLogs(tx, "logs.created_at desc, logs.id desc", func(log *Log) error {
+	emit := func(log *Log) error {
 		if log.ChannelId != 0 {
 			name, ok := channelNames[log.ChannelId]
 			if !ok {
@@ -628,9 +715,15 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 			}
 			log.ChannelName = name
 		}
+		log.appendTokenStatistics()
 		log.Other = formatLogOtherJSON(log.Other, visibility)
 		return fn(log)
-	})
+	}
+	tx, err := filter.apply(LOG_DB.WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	return streamLogs(tx, "logs.created_at desc, logs.id desc", emit)
 }
 
 // StreamUserLogs is StreamAllLogs for one user's own logs, shaped like the
@@ -645,6 +738,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 		count++
 		log.Id = count
 		log.ChannelName = ""
+		log.appendTokenStatistics()
 		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
 		return fn(log)
 	})

@@ -18,19 +18,30 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { getRouteApi } from '@tanstack/react-router'
 import { Loader2 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { useStatus } from '@/hooks/use-status'
 import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
 
-import { exportLogs } from '../../api'
+import { exportAnomalyLogs, exportLogs } from '../../api'
 import {
   downloadCsv,
+  getAnomalyCsvHeader,
+  getAnomalyCsvRow,
   getLogCsvHeader,
   getLogCsvRow,
   toCsvLine,
@@ -42,6 +53,8 @@ import { useLogsViewScope } from '../usage-logs-provider'
 const route = getRouteApi('/_authenticated/usage-logs/$section')
 const DAY_MS = 24 * 60 * 60 * 1000
 const DEFAULT_MAX_RANGE_DAYS = 365
+const ANOMALY_MAX_RANGE_DAYS = 31
+type ExportFormat = 'detail' | 'anomalies'
 
 /**
  * Export button for the common logs page. It asks for the time range, then
@@ -53,14 +66,19 @@ export function ExportLogsDialog() {
   const searchParams = route.useSearch()
   const { canManageScope, isAdminView } = useLogsViewScope()
   const { status } = useStatus()
+  const formatId = useId()
   const [open, setOpen] = useState(false)
   const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
+  const [selectedFormat, setSelectedFormat] = useState<ExportFormat>('detail')
   const [exportedCount, setExportedCount] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
   if (!canManageScope && status?.log_export_enabled === false) return null
 
-  const maxDays = status?.log_max_range_days || DEFAULT_MAX_RANGE_DAYS
+  const exportingAnomalies = isAdminView && selectedFormat === 'anomalies'
+  const maxDays = exportingAnomalies
+    ? ANOMALY_MAX_RANGE_DAYS
+    : status?.log_max_range_days || DEFAULT_MAX_RANGE_DAYS
   const startMs = range.start?.getTime()
   const endMs = range.end?.getTime()
   let rangeError: string | null = null
@@ -76,9 +94,19 @@ export function ExportLogsDialog() {
   const exporting = exportedCount !== null
   const canExport =
     startMs !== undefined && endMs !== undefined && !rangeError && !exporting
+  const formats: { value: ExportFormat; label: string }[] = [
+    { value: 'detail', label: t('Detailed logs') },
+    { value: 'anomalies', label: t('Request anomalies') },
+  ]
+
+  const progressMessage = (count: number) =>
+    exportingAnomalies
+      ? t('Exported rows ({{count}})', { count })
+      : t('Exported {{count}} logs', { count })
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
+      setSelectedFormat('detail')
       const defaults = getDefaultTimeRange()
       setRange({
         start: searchParams.startTime
@@ -98,38 +126,51 @@ export function ExportLogsDialog() {
     if (!range.start || !range.end) return
     const controller = new AbortController()
     abortRef.current = controller
-    const lines = [toCsvLine(getLogCsvHeader(isAdminView, t))]
+    const header = exportingAnomalies
+      ? getAnomalyCsvHeader(t)
+      : getLogCsvHeader(isAdminView, t)
+    const filename = exportingAnomalies ? 'request-anomalies' : 'usage-logs'
+    const lines = [toCsvLine(header)]
+    const appendRow = (cells: string[]) => {
+      lines.push(toCsvLine(cells))
+      if ((lines.length - 1) % 500 === 0) setExportedCount(lines.length - 1)
+    }
     setExportedCount(0)
     try {
-      const count = await exportLogs(
-        {
-          ...buildApiParams({
-            page: 1,
-            pageSize: 1,
-            searchParams,
-            isAdmin: isAdminView,
-          }),
-          p: undefined,
-          page_size: undefined,
-          start_timestamp: Math.floor(range.start.getTime() / 1000),
-          end_timestamp: Math.floor(range.end.getTime() / 1000),
-        },
-        isAdminView,
-        {
-          signal: controller.signal,
-          onLog: (log) => {
-            lines.push(toCsvLine(getLogCsvRow(log, isAdminView, t)))
-            if (lines.length % 500 === 0) setExportedCount(lines.length - 1)
-          },
-        }
-      )
+      const { type, ...filters } = buildApiParams({
+        page: 1,
+        pageSize: 1,
+        searchParams,
+        isAdmin: isAdminView,
+      })
+      const params = {
+        ...filters,
+        p: undefined,
+        page_size: undefined,
+        start_timestamp: Math.floor(range.start.getTime() / 1000),
+        end_timestamp: Math.floor(range.end.getTime() / 1000),
+      }
+      const count = exportingAnomalies
+        ? await exportAnomalyLogs(params, {
+            signal: controller.signal,
+            onLog: (log) => {
+              const cells = getAnomalyCsvRow(log)
+              if (!cells) throw new Error(t('Failed to export logs'))
+              appendRow(cells)
+            },
+          })
+        : await exportLogs({ ...params, type }, isAdminView, {
+            signal: controller.signal,
+            onLog: (log) => appendRow(getLogCsvRow(log, isAdminView, t)),
+          })
       downloadCsv(
-        `usage-logs-${dayjs(range.start).format('YYYYMMDD')}-${dayjs(range.end).format('YYYYMMDD')}.csv`,
+        `${filename}-${dayjs(range.start).format('YYYYMMDD')}-${dayjs(range.end).format('YYYYMMDD')}.csv`,
         lines
       )
-      toast.success(t('Exported {{count}} logs', { count }))
+      toast.success(progressMessage(count))
       setOpen(false)
     } catch (error) {
+      controller.abort()
       handleServerError(error, t('Failed to export logs'))
     } finally {
       abortRef.current = null
@@ -147,10 +188,17 @@ export function ExportLogsDialog() {
         </Button>
       }
       title={t('Export logs')}
-      description={t(
-        'Choose a time range of up to {{days}} days. The other filters on this page also apply.',
-        { days: maxDays }
-      )}
+      description={
+        exportingAnomalies
+          ? t(
+              'Choose a time range of up to {{days}} days. This export includes anomaly metadata collected after the upgrade. Other filters still apply.',
+              { days: maxDays }
+            )
+          : t(
+              'Choose a time range of up to {{days}} days. The other filters on this page also apply.',
+              { days: maxDays }
+            )
+      }
       contentClassName='sm:max-w-md'
       footer={
         <>
@@ -174,6 +222,30 @@ export function ExportLogsDialog() {
       }
     >
       <div className='space-y-2'>
+        {isAdminView && (
+          <div className='space-y-2'>
+            <Label htmlFor={formatId}>{t('Export format')}</Label>
+            <Select
+              items={formats}
+              value={selectedFormat}
+              onValueChange={(value) => value && setSelectedFormat(value)}
+              disabled={exporting}
+            >
+              <SelectTrigger id={formatId} className='w-full'>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {formats.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
         <CompactDateTimeRangePicker
           start={range.start}
           end={range.end}
@@ -186,7 +258,7 @@ export function ExportLogsDialog() {
         )}
         {exporting && (
           <p aria-live='polite' className='text-muted-foreground text-sm'>
-            {t('Exported {{count}} logs', { count: exportedCount })}
+            {progressMessage(exportedCount)}
           </p>
         )}
       </div>

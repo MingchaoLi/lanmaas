@@ -180,7 +180,11 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				common.SetDatabaseTypes(oldType, oldLogType)
 				hotBuckets.Clear()
 			})
+			wasMasterForMigration := common.IsMasterNode
+			common.IsMasterNode = true
+			t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 			require.NoError(t, model.InitDB())
+			common.IsMasterNode = wasMasterForMigration
 			db := model.DB
 			sqlDB, err := db.DB()
 			require.NoError(t, err)

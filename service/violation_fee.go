@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -53,12 +54,12 @@ func WrapAsViolationFeeGrokCSAM(err *types.NewAPIError) *types.NewAPIError {
 // - if error.code already has the violation-fee prefix, skip-retry is enabled.
 //
 // It must be called before retry decision logic.
-func NormalizeViolationFeeError(err *types.NewAPIError) *types.NewAPIError {
+func NormalizeViolationFeeError(err *types.NewAPIError, channelType ...int) *types.NewAPIError {
 	if err == nil {
 		return nil
 	}
 
-	if HasCSAMViolationMarker(err) {
+	if len(channelType) > 0 && channelType[0] == constant.ChannelTypeXai && HasCSAMViolationMarker(err) {
 		return WrapAsViolationFeeGrokCSAM(err)
 	}
 
@@ -101,7 +102,7 @@ func calcViolationFeeQuota(amount, groupRatio float64) int {
 // ChargeViolationFeeIfNeeded charges an additional fee after the normal flow finishes (including refund).
 // It uses Grok fee settings as the fee policy.
 func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
-	if ctx == nil || relayInfo == nil || apiErr == nil {
+	if ctx == nil || relayInfo == nil || apiErr == nil || relayInfo.ChannelMeta == nil || relayInfo.ChannelType != constant.ChannelTypeXai {
 		return false
 	}
 	//if relayInfo.IsPlayground {
@@ -122,6 +123,9 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		return false
 	}
 
+	if !relayInfo.BeginViolationFeeCharge() {
+		return false
+	}
 	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
 		logger.LogError(ctx, common.LogText("failed to charge violation fee: %s", err.Error()))
 		return false

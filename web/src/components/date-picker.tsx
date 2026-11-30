@@ -43,12 +43,16 @@ type DatePickerProps = {
   selected: Date | undefined
   onSelect: (date: Date | undefined) => void
   placeholder?: string
+  id?: string
+  invalid?: boolean
 }
 
 export function DatePicker({
   selected,
   onSelect,
   placeholder,
+  id,
+  invalid,
 }: DatePickerProps) {
   const { t, i18n } = useTranslation()
   const placeholderText = placeholder ?? t('Pick a date')
@@ -59,6 +63,8 @@ export function DatePicker({
       <PopoverTrigger
         render={
           <Button
+            id={id}
+            aria-invalid={invalid}
             variant='outline'
             data-empty={!selected}
             className='data-[empty=true]:text-muted-foreground w-[240px] justify-start text-start font-normal'

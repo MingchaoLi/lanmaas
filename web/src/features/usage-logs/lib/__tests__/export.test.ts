@@ -47,7 +47,7 @@ const consumeLog: UsageLog = {
     cache_creation_tokens_1h: 5,
   }),
   request_id: 'req-1',
-  upstream_request_id: '',
+  upstream_request_id: 'provider-1',
 }
 
 async function chineseTranslator() {
@@ -91,6 +91,7 @@ describe('usage log CSV export', () => {
     expect(row).toHaveLength(header.length)
     expect(row[header.indexOf('用户')]).toBe('alice')
     expect(row[header.indexOf('渠道')]).toBe('#162 azure')
+    expect(row[header.indexOf('Upstream Request ID')]).toBe('provider-1')
   })
 
   test('consume log row matches the log table values', async () => {
@@ -107,7 +108,7 @@ describe('usage log CSV export', () => {
       '16',
       '1906',
       '15',
-      '$0.5',
+      '¥0.5',
       '3s',
       '203.0.113.9',
       'req-1',

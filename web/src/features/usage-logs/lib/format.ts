@@ -562,6 +562,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   // Logs
   'log.clear': 'Cleared historical logs',
   'log.cleanup_start': 'Log cleanup task started.',
+  view_relay_anomaly:
+    'Viewed relay anomaly {{anomaly_id}} for request {{relay_request_id}}',
   // Generic middleware fallback
   generic: '{{method}} {{route}}',
 }

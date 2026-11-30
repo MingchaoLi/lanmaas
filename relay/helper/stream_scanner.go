@@ -129,6 +129,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	cleanup := func() {
 		cleanupOnce.Do(func() {
+			service.PrepareRelayDiagnosticClose(c, info.StreamStatus)
 			cancel()
 			stop()
 			if resp.Body != nil {
@@ -158,8 +159,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		gopool.Go(func() {
 			defer func() {
 				if r := recover(); r != nil {
-					logger.LogError(c, common.LogText("ping goroutine panic: %v", r))
-					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("ping panic: %v", r))
+					service.RecordRelayDiagnosticFailure(c, "stream_panic", fmt.Errorf("ping panic: %v", r))
+					logger.LogError(c, common.LogText("ping goroutine panicked"))
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("ping panic"))
 					stop()
 				}
 				logger.LogDebug(c, "ping goroutine exited")
@@ -208,19 +210,22 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	gopool.Go(func() {
 		defer func() {
 			if r := recover(); r != nil {
-				logger.LogError(c, common.LogText("data handler goroutine panic: %v", r))
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("handler panic: %v", r))
+				service.RecordRelayDiagnosticFailure(c, "stream_panic", fmt.Errorf("handler panic: %v", r))
+				logger.LogError(c, common.LogText("data handler goroutine panicked"))
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("handler panic"))
 			}
 			stop()
 			wg.Done()
 		}()
 		sr := newStreamResult(info.StreamStatus)
+		sr.onError = func(err error) { service.RecordRelayDiagnosticFailure(c, "response_handler", err) }
 		for data := range dataChan {
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
 				ExtendWriteDeadline(c)
+				service.ObserveRelayStreamData(c, data)
 				dataHandler(data, sr)
 			}()
 			if sr.IsStopped() {
@@ -235,8 +240,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		defer func() {
 			close(dataChan)
 			if r := recover(); r != nil {
-				logger.LogError(c, common.LogText("scanner goroutine panic: %v", r))
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("scanner panic: %v", r))
+				service.RecordRelayDiagnosticFailure(c, "stream_panic", fmt.Errorf("scanner panic: %v", r))
+				logger.LogError(c, common.LogText("scanner goroutine panicked"))
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("scanner panic"))
 			}
 			stop()
 			logger.LogDebug(c, "scanner goroutine exited")
@@ -255,7 +261,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
-			logger.LogDebug(c, "stream scanner data: %s", data)
+			logger.LogDebug(c, "stream scanner event bytes=%d", len(data))
 
 			if len(data) < 6 {
 				continue
@@ -308,6 +314,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	cleanup()
+	service.RecordRelayDiagnosticStream(c, info.StreamStatus)
 	if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
 		logger.LogInfo(c, common.LogText("stream ended: %s", info.StreamStatus.Summary()))
 	} else {

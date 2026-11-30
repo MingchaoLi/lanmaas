@@ -18,7 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, test } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+
+import { api } from '@/lib/api'
 
 import type { UsageLog } from '../../data/schema'
 import type { LogOtherData } from '../../types'
@@ -52,7 +55,7 @@ function makeLog(other: LogOtherData): UsageLog {
   }
 }
 
-function renderDetails(isAdmin: boolean): void {
+function renderDetails(isAdmin: boolean, isRoot = false) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -60,7 +63,7 @@ function renderDetails(isAdmin: boolean): void {
   queryClient.setQueryData(['status'], {}, { updatedAt: freshAt })
   queryClients.push(queryClient)
 
-  render(
+  return render(
     <QueryClientProvider client={queryClient}>
       <DetailsDialog
         log={makeLog({
@@ -69,7 +72,7 @@ function renderDetails(isAdmin: boolean): void {
           },
         })}
         isAdmin={isAdmin}
-        isRoot={false}
+        isRoot={isRoot}
         open
         onOpenChange={() => undefined}
       />
@@ -82,6 +85,92 @@ afterEach(() => {
     queryClient.clear()
   }
   queryClients.length = 0
+})
+
+describe('captured relay anomaly payloads', () => {
+  test('the details entry point is hidden from ordinary administrators', () => {
+    renderDetails(true)
+    expect(
+      screen.queryByRole('button', { name: 'Captured request and response' })
+    ).toBeNull()
+  })
+
+  test('loads the selected attempt on demand and displays its body as text', async () => {
+    const body = '<strong data-captured-response>provider body</strong>'
+    const frame = 'data: <em data-captured-sse>malformed event</em>'
+    const get = vi
+      .spyOn(api, 'get')
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: {
+            items: [
+              { id: 42, request_id: 'req-1', attempt: 2, channel_id: 15 },
+              { id: 36, request_id: 'req-1', attempt: 1, channel_id: 15 },
+            ],
+            total: 2,
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: {
+            id: 42,
+            request_id: 'req-1',
+            upstream_request_id: 'provider-req-2',
+            payload: {
+              client_request: { body: 'client input' },
+              upstream_request: { headers: { authorization: ['[REDACTED]'] } },
+              upstream_response: { body, body_truncated: true },
+              upstream_anomaly_frame: { body: frame },
+              client_response: { body: 'gateway error' },
+            },
+          },
+        },
+      })
+    const user = userEvent.setup()
+    renderDetails(true, true)
+    expect(
+      get.mock.calls.filter(([url]) => url.includes('/anomalies'))
+    ).toHaveLength(0)
+
+    const toggle = screen.getByRole('button', {
+      name: 'Captured request and response',
+    })
+    await user.click(toggle)
+    const select = await screen.findByRole('combobox', {
+      name: 'Select a captured attempt',
+    })
+    expect(get).toHaveBeenCalledWith(
+      '/api/log/anomalies?request_id=req-1&p=1&page_size=20',
+      expect.anything()
+    )
+    expect(get).not.toHaveBeenCalledWith(
+      '/api/log/anomalies/42',
+      expect.anything()
+    )
+    await user.click(select)
+    await user.click(
+      await screen.findByRole('option', { name: 'Attempt 2 · Channel 15' })
+    )
+
+    expect(await screen.findByText(body)).toBeVisible()
+    expect(document.querySelector('[data-captured-response]')).toBeNull()
+    expect(screen.getByText('Failed upstream SSE event')).toBeVisible()
+    expect(screen.getByText(frame)).toBeVisible()
+    expect(document.querySelector('[data-captured-sse]')).toBeNull()
+    expect(screen.getByText('provider-req-2')).toBeVisible()
+    expect(screen.getByText('client input')).toBeVisible()
+    expect(screen.getByText(/\[REDACTED\]/)).toBeVisible()
+    expect(screen.getByText('gateway error')).toBeVisible()
+    expect(screen.getByText('Body capture was truncated.')).toBeVisible()
+    expect(get).toHaveBeenCalledWith('/api/log/anomalies/42', expect.anything())
+
+    await user.click(toggle)
+    expect(screen.queryByText(body)).toBeNull()
+    get.mockRestore()
+  })
 })
 
 describe('usage log reject reason', () => {

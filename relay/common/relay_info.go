@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -81,24 +82,30 @@ type TokenCountMeta struct {
 }
 
 type RelayInfo struct {
-	TokenId           int
-	TokenKey          string
-	TokenGroup        string
-	UserId            int
-	UsingGroup        string // 使用的分组，当auto跨分组重试时，会变动
-	UserGroup         string // 用户所在分组
-	TokenUnlimited    bool
-	StartTime         time.Time
-	FirstResponseTime time.Time
-	isFirstResponse   bool
+	textConsumptionStarted atomic.Bool
+	violationFeeStarted    atomic.Bool
+	TokenId                int
+	TokenKey               string
+	TokenGroup             string
+	UserId                 int
+	UsingGroup             string // 使用的分组，当auto跨分组重试时，会变动
+	UserGroup              string // 用户所在分组
+	TokenUnlimited         bool
+	StartTime              time.Time
+	FirstResponseTime      time.Time
+	isFirstResponse        bool
 	//SendLastReasoningResponse bool
-	IsStream               bool
-	IsGeminiBatchEmbedding bool
-	IsPlayground           bool
-	UsePrice               bool
-	RelayMode              int
-	OriginModelName        string
-	ResponseModel          *ResponseModel
+	IsStream                   bool
+	IsGeminiBatchEmbedding     bool
+	IsPlayground               bool
+	UsePrice                   bool
+	RelayMode                  int
+	OriginModelName            string
+	ResponseModel              *ResponseModel
+	UpstreamUsageIssue         *UpstreamUsageIssue
+	LocalUsageDiagnostic       string
+	ReportedUsageSemantic      string
+	UpstreamChatUsageRequested bool
 
 	// BillingModelName is the pricing identity for this request. It is kept
 	// separate from OriginModelName and UpstreamModelName so virtual pricing
@@ -267,6 +274,10 @@ func (info *RelayInfo) RequestedImageCount() int {
 
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.ResponseModel = nil
+	info.UpstreamUsageIssue = nil
+	info.LocalUsageDiagnostic = ""
+	info.ReportedUsageSemantic = ""
+	info.UpstreamChatUsageRequested = false
 	info.FinalRequestRelayFormat = ""
 	info.RequestConversionChain = nil
 	info.InitRequestConversionChain()
@@ -1279,4 +1290,31 @@ func RemoveGeminiDisabledFields(jsonData []byte) ([]byte, error) {
 		return jsonData, nil
 	}
 	return jsonDataAfter, nil
+}
+
+// BeginTextConsumption owns the request's one consume-log/count operation.
+// BillingSession additionally refuses a late completion after refund.
+func (info *RelayInfo) BeginTextConsumption() bool {
+	if owner, ok := info.Billing.(interface{ BeginTextConsumption() bool }); ok {
+		return owner.BeginTextConsumption()
+	}
+	return info.textConsumptionStarted.CompareAndSwap(false, true)
+}
+
+// BeginViolationFeeCharge prevents repeated failure finalization from applying
+// the provider-specific surcharge more than once to this request.
+func (info *RelayInfo) BeginViolationFeeCharge() bool {
+	return info.violationFeeStarted.CompareAndSwap(false, true)
+}
+
+// FinishTextConsumption permits recovery when settlement failed before the
+// consume record was committed. BillingSession separately tracks funding.
+func (info *RelayInfo) FinishTextConsumption(recorded bool) {
+	if owner, ok := info.Billing.(interface{ FinishTextConsumption(bool) }); ok {
+		owner.FinishTextConsumption(recorded)
+		return
+	}
+	if !recorded {
+		info.textConsumptionStarted.Store(false)
+	}
 }

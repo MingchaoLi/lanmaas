@@ -1,10 +1,12 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -184,6 +186,9 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 }
 
 func InitDB() (err error) {
+	if err := ValidateAtomicBillingConfiguration(); err != nil {
+		return err
+	}
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
 		common.SetMainDatabaseType(dbType)
@@ -195,6 +200,15 @@ func InitDB() (err error) {
 			db = db.Debug()
 		}
 		DB = db
+		if DB.Migrator().HasTable(&QuotaDataProtocol{}) {
+			var protocol QuotaDataProtocol
+			if err := DB.First(&protocol, 1).Error; err != nil {
+				return err
+			}
+			if protocol.Version != 2 || protocol.Phase == "legacy" {
+				return errors.New("dashboard generation is fenced or unsupported")
+			}
+		}
 		// MySQL charset/collation startup check: ensure Chinese-capable charset
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 			if err := checkMySQLChineseSupport(DB); err != nil {
@@ -213,6 +227,12 @@ func InitDB() (err error) {
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
 		if !common.IsMasterNode {
+			if err := CheckQuotaDataReady(); err != nil {
+				return err
+			}
+			if err := initializeQuotaDataJournal(); err != nil {
+				return err
+			}
 			// Only the master node migrates. A node that cannot read the deadline
 			// keeps rejecting legacy access tokens instead of refusing to start.
 			if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
@@ -224,12 +244,80 @@ func InitDB() (err error) {
 			//_, _ = sqlDB.Exec("ALTER TABLE channels MODIFY model_mapping TEXT;") // TODO: delete this line when most users have upgraded
 		}
 		common.SysLog(common.LogText("database migration started"))
+		phase := "active"
+		if DB.Migrator().HasTable(&QuotaData{}) && !DB.Migrator().HasTable(&QuotaDataProtocol{}) {
+			phase = "staging"
+		}
+		mode := "rc45"
+		if DB.Migrator().HasTable(&QuotaData{}) && !DB.Migrator().HasColumn(&QuotaData{}, "NodeName") {
+			mode = "rc10"
+		}
 		err = migrateDB()
-		return err
+		if err != nil {
+			return err
+		}
+		return InitializeQuotaDataStorage(mode, phase)
 	} else {
 		common.FatalLog(err)
 	}
 	return err
+}
+
+// InitHistoryWorkerDatabases opens the same stores as the gateways without
+// running schema migration or account initialization on the worker.
+func InitHistoryWorkerDatabases() error {
+	if os.Getenv("SQL_DSN") == "" && os.Getenv("SQLITE_PATH") == "" {
+		return errors.New("history worker requires an explicit SQL_DSN or SQLITE_PATH")
+	}
+	database, dbType, err := chooseDB("SQL_DSN", false)
+	if err != nil {
+		return err
+	}
+	DB, LOG_DB = database, database
+	common.SetDatabaseTypes(dbType, dbType)
+	if os.Getenv("LOG_SQL_DSN") != "" {
+		logs, logType, err := chooseDB("LOG_SQL_DSN", true)
+		if err != nil {
+			_ = CloseDB()
+			return err
+		}
+		LOG_DB = logs
+		common.SetLogDatabaseType(logType)
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		_ = CloseDB()
+		return errors.New("history worker requires a log database with stable numeric log IDs")
+	}
+	initCol()
+	for _, db := range []*gorm.DB{DB, LOG_DB} {
+		pool, err := db.DB()
+		if err != nil {
+			_ = CloseDB()
+			return err
+		}
+		pool.SetMaxOpenConns(4)
+		pool.SetMaxIdleConns(2)
+		pool.SetConnMaxLifetime(time.Minute)
+	}
+	var protocol QuotaDataProtocol
+	if err = DB.Select("version", "phase").First(&protocol, 1).Error; err != nil {
+		_ = CloseDB()
+		return fmt.Errorf("read dashboard storage protocol for history worker: %w", err)
+	}
+	if protocol.Version != 2 || protocol.Phase != "active" {
+		_ = CloseDB()
+		return errors.New("history worker requires the dashboard storage cutover to be active")
+	}
+	var interval Option
+	err = DB.Where(commonKeyCol+" = ?", "DataExportInterval").Take(&interval).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		_ = CloseDB()
+		return err
+	}
+	if minutes, err := strconv.Atoi(interval.Value); err == nil && minutes > 0 {
+		common.DataExportInterval = minutes
+	}
+	return nil
 }
 
 func InitLogDB() (err error) {
@@ -355,6 +443,16 @@ func migrateDB() error {
 		&Midjourney{},
 		&TopUp{},
 		&QuotaData{},
+		&DashboardTokenCorrection{},
+		&DashboardTokenBackfillState{},
+		&DashboardRebuiltQuotaData{},
+		&DashboardRebuiltQuotaHour{},
+		&QuotaDataProtocol{},
+		&QuotaDataWriterLock{},
+		&QuotaDataBatchReceipt{},
+		&QuotaDataArchive{},
+		&QuotaDataSpool{},
+		&BillingSettlementReceipt{},
 		&Task{},
 		&TaskPlugin{},
 		&Model{},
@@ -402,6 +500,9 @@ func migrateDB() error {
 		if err := migrateReconciliationTables(DB); err != nil {
 			return err
 		}
+		if err := DB.AutoMigrate(&RelayAnomaly{}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -413,7 +514,7 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	if err := LOG_DB.AutoMigrate(&Log{}); err != nil {
+	if err := LOG_DB.AutoMigrate(&Log{}, &RelayAnomaly{}); err != nil {
 		return err
 	}
 	return migrateReconciliationTables(LOG_DB)

@@ -23,6 +23,8 @@ import type { UsageLog } from './data/schema'
 import { buildQueryParams } from './lib/query-params'
 import { parseTaskArtifactsResponse } from './lib/task-artifacts'
 import type {
+  AnomalyLogDetail,
+  AnomalyLogRecord,
   GetLogsParams,
   GetLogsResponse,
   GetLogStatsParams,
@@ -89,26 +91,20 @@ export const getUserLogStats = (
 ) => fetchLogStats('/api/log', params, false)
 
 /**
- * Stream the logs matching params, newest first. The server sends one JSON
- * log per line and ends with an API response object; a stream that ends
- * without a successful one is a failed export. Resolves with the log count.
+ * Stream matching logs. The server sends one JSON
+ * row per line and ends with an API response object containing the row count.
  */
-export async function exportLogs(
+async function streamLogExport<Row>(
+  endpoint: string,
   params: GetLogsParams,
-  isAdmin: boolean,
-  options: { signal: AbortSignal; onLog: (log: UsageLog) => void }
+  options: { signal: AbortSignal; onLog: (log: Row) => void }
 ): Promise<number> {
-  const queryParams = buildQueryParams(
-    params as unknown as Record<string, unknown>
-  )
-  const response = await fetch(
-    `${buildApiPath('/api/log', isAdmin)}/export?${queryParams}`,
-    {
-      credentials: 'include',
-      headers: await getFreshAuthHeaders(),
-      signal: options.signal,
-    }
-  )
+  const queryParams = buildQueryParams({ ...params })
+  const response = await fetch(`${endpoint}?${queryParams}`, {
+    credentials: 'include',
+    headers: await getFreshAuthHeaders(),
+    signal: options.signal,
+  })
   if (!response.ok || !response.body) {
     const body: unknown = await response.json().catch(() => null)
     throw createServerError(body ?? { status: response.status })
@@ -131,8 +127,14 @@ export async function exportLogs(
       } catch {
         throw createServerError(null)
       }
-      if (typeof parsed.success === 'boolean') result = parsed
-      else options.onLog(parsed as UsageLog)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw createServerError(null)
+      }
+      if (typeof parsed.success === 'boolean') {
+        result = parsed
+      } else {
+        options.onLog(parsed as Row)
+      }
     }
     if (done) break
   }
@@ -140,6 +142,61 @@ export async function exportLogs(
     throw createServerError(result)
   }
   return result.data?.count ?? 0
+}
+
+export function exportLogs(
+  params: GetLogsParams,
+  isAdmin: boolean,
+  options: { signal: AbortSignal; onLog: (log: UsageLog) => void }
+) {
+  return streamLogExport(
+    `${buildApiPath('/api/log', isAdmin)}/export`,
+    params,
+    options
+  )
+}
+
+export function exportAnomalyLogs(
+  params: Omit<GetLogsParams, 'type' | 'p' | 'page_size'>,
+  options: { signal: AbortSignal; onLog: (log: AnomalyLogRecord) => void }
+) {
+  return streamLogExport('/api/log/anomalies/export', params, options)
+}
+
+export async function getAnomalyLogs(
+  requestId: string,
+  page: number,
+  pageSize: number,
+  signal: AbortSignal
+) {
+  const query = buildQueryParams({
+    request_id: requestId,
+    p: page,
+    page_size: pageSize,
+  })
+  const response = await api.get<{
+    success: boolean
+    data?: { items: AnomalyLogRecord[]; total: number }
+  }>(`/api/log/anomalies?${query}`, {
+    signal,
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  if (!response.data?.success || !response.data.data) {
+    throw createServerError(response.data)
+  }
+  return response.data.data
+}
+
+export async function getAnomalyLogDetail(id: number, signal: AbortSignal) {
+  const response = await api.get<{ success: boolean; data?: AnomalyLogDetail }>(
+    `/api/log/anomalies/${id}`,
+    { signal, skipBusinessError: true, skipErrorHandler: true }
+  )
+  if (!response.data?.success || !response.data.data) {
+    throw createServerError(response.data)
+  }
+  return response.data.data
 }
 
 export async function getUserInfo(

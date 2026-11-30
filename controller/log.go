@@ -1,8 +1,12 @@
 package controller
 
 import (
+	"context"
+	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -11,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // logFilterFromQuery reads the log search shared by the log list and the log
@@ -32,8 +37,38 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	if admin {
 		filter.Username = c.Query("username")
 		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		filter.UpstreamUsageIssueOnly = c.Query("upstream_usage_issue_only") == "true"
 	}
 	return filter
+}
+
+func allowUpstreamUsageIssueFilter(c *gin.Context, all bool) bool {
+	if c.Query("upstream_usage_issue_only") != "true" || (all && c.GetInt("role") >= common.RoleAdminUser) {
+		return true
+	}
+	common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request parameters: {{error}}", map[string]any{
+		"error": "the upstream usage anomaly filter requires the administrator log view",
+	}))
+	return false
+}
+
+func limitUpstreamUsageIssueRange(filter *model.LogFilter) error {
+	const maxDays = 1
+	const daySeconds = 24 * 3600
+	now := common.GetTimestamp()
+	if filter.EndTimestamp == 0 || filter.EndTimestamp > now {
+		filter.EndTimestamp = now
+	}
+	if filter.StartTimestamp == 0 && filter.EndTimestamp > 0 {
+		filter.StartTimestamp = max(1, filter.EndTimestamp-3600)
+	}
+	if filter.StartTimestamp <= 0 || filter.StartTimestamp > filter.EndTimestamp {
+		return common.NewMessage("End time must be after start time")
+	}
+	if filter.EndTimestamp-filter.StartTimestamp > daySeconds {
+		return common.NewMessage("The time range cannot exceed {{days}} days", map[string]any{"days": maxDays})
+	}
+	return nil
 }
 
 // limitLogTimeRange returns the start of a log or dashboard search kept within
@@ -45,8 +80,11 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 	if endTimestamp != 0 {
 		end = min(end, endTimestamp)
 	}
+	if startTimestamp < 0 || end < startTimestamp {
+		return 0, common.NewMessage("End time must be after start time")
+	}
 	if startTimestamp == 0 {
-		return end - maxRange, nil
+		return max(0, end-maxRange), nil
 	}
 	if end-startTimestamp > maxRange {
 		return 0, common.NewMessage("The time range cannot exceed {{days}} days", map[string]any{"days": maxRange / (24 * 60 * 60)})
@@ -55,8 +93,22 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 }
 
 func GetAllLogs(c *gin.Context) {
+	if !allowUpstreamUsageIssueFilter(c, true) {
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
-	logs, total, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	filter := logFilterFromQuery(c, true)
+	ctx := c.Request.Context()
+	if filter.UpstreamUsageIssueOnly {
+		if err := limitUpstreamUsageIssueRange(&filter); err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	logs, total, err := model.GetAllLogs(ctx, filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -73,6 +125,9 @@ func GetAllLogs(c *gin.Context) {
 }
 
 func GetUserLogs(c *gin.Context) {
+	if !allowUpstreamUsageIssueFilter(c, false) {
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
 	filter := logFilterFromQuery(c, false)
 	if c.GetInt("role") < common.RoleAdminUser {
@@ -96,11 +151,17 @@ func GetUserLogs(c *gin.Context) {
 
 // ExportAllLogs streams every user's logs matching the search.
 func ExportAllLogs(c *gin.Context) {
+	if !allowUpstreamUsageIssueFilter(c, true) {
+		return
+	}
 	exportLogs(c, true)
 }
 
 // ExportUserLogs streams the caller's own logs matching the search.
 func ExportUserLogs(c *gin.Context) {
+	if !allowUpstreamUsageIssueFilter(c, false) {
+		return
+	}
 	if c.GetInt("role") < common.RoleAdminUser && !operation_setting.GetLogSetting().UserExportEnabled {
 		common.ApiErrorT(c, "Log export is disabled")
 		return
@@ -108,18 +169,28 @@ func ExportUserLogs(c *gin.Context) {
 	exportLogs(c, false)
 }
 
-// exportLogs writes one JSON log per line, newest first, and ends with an API
-// response object: success with the log count, or the failure. Each user runs
-// one export at a time, and every export stays within the longest log time
-// range.
+// exportLogs streams log records, then returns the row count or failure.
 func exportLogs(c *gin.Context, all bool) {
-	filter := logFilterFromQuery(c, all)
-	startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
-	if err != nil {
-		common.ApiError(c, err)
+	if c.Query("summary_by") != "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request parameters: {{error}}", map[string]any{
+			"error": "monthly export is available under Reconciliation",
+		}))
 		return
 	}
-	filter.StartTimestamp = startTimestamp
+	filter := logFilterFromQuery(c, all)
+	if filter.UpstreamUsageIssueOnly {
+		if err := limitUpstreamUsageIssueRange(&filter); err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+	} else {
+		startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		filter.StartTimestamp = startTimestamp
+	}
 
 	userId := c.GetInt("id")
 	release, ok, err := service.AcquireLogExportLock(userId)
@@ -140,8 +211,37 @@ func exportLogs(c *gin.Context, all bool) {
 	c.Status(http.StatusOK)
 
 	count := 0
+	includeEvidence := all && c.GetInt("role") >= common.RoleRootUser && !c.GetBool("use_access_token") && c.Query("include_diagnostics") == "true"
+	if includeEvidence {
+		if err := recordRelayEvidenceAccess(c, "relay_evidence.export", "", true, http.StatusOK); err != nil {
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+			return
+		}
+	}
 	writeLog := func(log *model.Log) error {
-		line, err := common.Marshal(log)
+		var record any = log
+		if includeEvidence {
+			var diagnostic any
+			if gjson.Get(log.Other, "admin_info.relay_diagnostic_capture").String() == "disabled" {
+				// This request's immutable capture setting excludes raw evidence.
+				// Historical rows without the marker still consult shared storage.
+				diagnostic = gin.H{"reason": "not_captured_pending_expired_or_evicted"}
+			} else {
+				evidence, evidenceErr := service.ReadRelayEvidence(log.RequestId)
+				if evidenceErr == nil {
+					if decodeErr := common.Unmarshal(evidence, &diagnostic); decodeErr != nil {
+						diagnostic = gin.H{"reason": "invalid_evidence_file"}
+					}
+				} else {
+					diagnostic = gin.H{"reason": evidenceErr.Error()}
+				}
+			}
+			record = struct {
+				*model.Log
+				Diagnostics any `json:"diagnostics"`
+			}{log, diagnostic}
+		}
+		line, err := common.Marshal(record)
 		if err != nil {
 			return err
 		}
@@ -152,12 +252,17 @@ func exportLogs(c *gin.Context, all bool) {
 		return nil
 	}
 	ctx := c.Request.Context()
+	if filter.UpstreamUsageIssueOnly {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	if all {
 		err = model.StreamAllLogs(ctx, filter, c.GetInt("role"), writeLog)
 	} else {
 		err = model.StreamUserLogs(ctx, userId, filter, writeLog)
 	}
-	if ctx.Err() != nil {
+	if c.Request.Context().Err() != nil {
 		return
 	}
 	// The status is already sent, so the result object becomes the last line.
@@ -260,4 +365,44 @@ func GetLogsSelfStat(c *gin.Context) {
 		},
 	})
 	return
+}
+
+// GetRelayDiagnosticEvidence exposes bounded, redacted evidence to roots only.
+func GetRelayDiagnosticEvidence(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if c.GetInt("role") < common.RoleRootUser || c.GetBool("use_access_token") {
+		_ = recordRelayEvidenceAccess(c, "relay_evidence.read", c.Param("request_id"), false, http.StatusForbidden)
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	data, err := service.ReadRelayEvidence(c.Param("request_id"))
+	if err != nil {
+		_ = recordRelayEvidenceAccess(c, "relay_evidence.read", c.Param("request_id"), false, http.StatusNotFound)
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "reason": err.Error()})
+		return
+	}
+	if auditErr := recordRelayEvidenceAccess(c, "relay_evidence.read", c.Param("request_id"), true, http.StatusOK); auditErr != nil {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", data)
+}
+
+func recordRelayEvidenceAccess(c *gin.Context, action, requestID string, success bool, status int) error {
+	if c.GetInt("id") <= 0 {
+		return errors.New("authenticated audit identity unavailable")
+	}
+	username := c.GetString("username")
+	if username == "" {
+		username = "unavailable"
+	}
+	params := map[string]any{}
+	if len(requestID) <= 128 {
+		params["target_request_id_sha256"] = hex.EncodeToString(common.Sha256Raw([]byte(requestID)))
+	}
+	return model.RecordAuditLog(c, model.AuditLog{
+		UserId: c.GetInt("id"), Username: username, ActorRole: c.GetInt("role"),
+		Category: model.AuditCategoryOperation, Action: action, Content: action, Status: status, Success: success,
+		Other: model.AuditOther{Op: &model.AuditOperation{Action: action, Params: params}},
+	})
 }

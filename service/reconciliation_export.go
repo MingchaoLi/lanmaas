@@ -72,11 +72,17 @@ func BuildReconciliationWorkbook(
 		_ = file.Close()
 		return nil, err
 	}
+	if err = stream.SetColWidth(5, 6, 18); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
 	header := []interface{}{
 		excelize.Cell{StyleID: headerStyle, Value: "用户"},
 		excelize.Cell{StyleID: headerStyle, Value: "时间"},
 		excelize.Cell{StyleID: headerStyle, Value: "模型"},
 		excelize.Cell{StyleID: headerStyle, Value: "费用"},
+		excelize.Cell{StyleID: headerStyle, Value: "请求数"},
+		excelize.Cell{StyleID: headerStyle, Value: "总 Token"},
 	}
 	if err = stream.SetRow("A1", header); err != nil {
 		_ = file.Close()
@@ -98,6 +104,10 @@ func BuildReconciliationWorkbook(
 			item.Period,
 			item.ModelName,
 			excelize.Cell{StyleID: amountStyle, Value: item.AmountUSD * exchangeRate},
+			item.LogCount,
+		}
+		if item.TokenTotal != nil {
+			row = append(row, *item.TokenTotal)
 		}
 		if err = stream.SetRow(cell, row); err != nil {
 			_ = file.Close()

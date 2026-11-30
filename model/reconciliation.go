@@ -102,8 +102,11 @@ func buildReconciliationRawSourceSQL(
 	periodExpression := reconciliationPeriodExpression(filter.Granularity, "l.created_at", timeRange)
 	selectExpression := fmt.Sprintf("l.user_id, l.model_name, %s AS period", periodExpression)
 	if includeAggregates {
+		// The raw tail still supplies request counts and fees. Archive and
+		// verify its usage before labeling a total as complete. A typed NULL
+		// keeps PostgreSQL UNIONs with two raw ranges compatible with bigint.
 		selectExpression = fmt.Sprintf(
-			"l.user_id, COALESCE(MAX(NULLIF(l.username, '')), '') AS username, l.model_name, %s AS period, SUM(l.quota) AS quota",
+			"l.user_id, COALESCE(MAX(NULLIF(l.username, '')), '') AS username, l.model_name, %s AS period, SUM(l.quota) AS quota, COUNT(*) AS log_count, NULLIF(COUNT(*), COUNT(*)) AS token_total",
 			periodExpression,
 		)
 	}
@@ -125,7 +128,7 @@ func buildReconciliationSummarySourceSQL(
 	selectExpression := fmt.Sprintf("s.user_id, s.model_name, %s AS period", periodExpression)
 	if includeAggregates {
 		selectExpression = fmt.Sprintf(
-			"s.user_id, COALESCE(MAX(NULLIF(s.username, '')), '') AS username, s.model_name, %s AS period, SUM(s.quota) AS quota",
+			"s.user_id, COALESCE(MAX(NULLIF(s.username, '')), '') AS username, s.model_name, %s AS period, SUM(s.quota) AS quota, SUM(s.log_count) AS log_count, CASE WHEN COUNT(s.token_total) = COUNT(*) THEN SUM(s.token_total) END AS token_total",
 			periodExpression,
 		)
 	}
@@ -166,7 +169,8 @@ func buildReconciliationGroupedSQL(
 
 	unionSQL := strings.Join(sources, " UNION ALL ")
 	if includeAggregates {
-		return "SELECT user_id, COALESCE(MAX(NULLIF(username, '')), '') AS username, model_name, period, SUM(quota) AS quota " +
+		return "SELECT user_id, COALESCE(MAX(NULLIF(username, '')), '') AS username, model_name, period, SUM(quota) AS quota, SUM(log_count) AS log_count, " +
+			"CASE WHEN COUNT(token_total) = COUNT(*) THEN SUM(token_total) END AS token_total " +
 			"FROM (" + unionSQL + ") AS reconciliation_sources " +
 			"GROUP BY user_id, model_name, period", args, nil
 	}

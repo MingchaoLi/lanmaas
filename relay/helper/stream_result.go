@@ -13,6 +13,7 @@ import (
 type StreamResult struct {
 	status  *relaycommon.StreamStatus
 	stopped bool
+	onError func(error)
 }
 
 func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {
@@ -24,6 +25,9 @@ func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {
 func (r *StreamResult) Error(err error) {
 	if err == nil {
 		return
+	}
+	if r.onError != nil {
+		r.onError(err)
 	}
 	r.status.RecordError(err.Error())
 	var apiErr *types.NewAPIError

@@ -420,3 +420,22 @@ func IsRecordErrorLog(e *NewAPIError) bool {
 	}
 	return *e.recordErrorLog
 }
+
+// WithPublicFields copies the error while retaining status and retry/logging
+// options. Callers supply protocol-safe categories and a public message; the
+// original error remains available to internal classification and root evidence.
+func (e *NewAPIError) WithPublicFields(message string, code ErrorCode, kind string) *NewAPIError {
+	if e == nil {
+		return nil
+	}
+	result := *e
+	result.Err = errors.New(message)
+	result.errorCode = code
+	result.Metadata = nil
+	if result.errorType == ErrorTypeClaudeError {
+		result.RelayError = ClaudeError{Type: kind, Message: message}
+	} else {
+		result.RelayError = OpenAIError{Message: message, Type: kind, Code: string(code)}
+	}
+	return &result
+}

@@ -1075,7 +1075,11 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Create(&releasedAuditLog{UserId: 1, Type: model.LogTypeLogin, Content: "historical login", CreatedAt: 100, RequestId: "legacy-request"}).Error)
 					}
 					for range 2 {
+						wasMasterForMigration := common.IsMasterNode
+						common.IsMasterNode = true
+						t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 						require.NoError(t, model.InitDB())
+						common.IsMasterNode = wasMasterForMigration
 						require.NoError(t, model.InitLogDB())
 					}
 					if !upgrade {

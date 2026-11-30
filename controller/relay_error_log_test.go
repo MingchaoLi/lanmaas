@@ -4,11 +4,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
@@ -95,5 +97,39 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	assert.NotContains(t, userOther, "admin_info")
 	for _, key := range []string{"channel_id", "channel_name", "channel_type"} {
 		assert.NotContains(t, userOther, key)
+	}
+}
+
+func TestRelayFailureDoesNotAppendJSONToCommittedStream(t *testing.T) {
+	t.Setenv("RELAY_DIAGNOSTICS_CAPTURE", "")
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("{"))
+	c.Request.Header.Set("Content-Type", "application/json")
+	const prefix = "data: {\"type\":\"message_start\"}\n\n"
+	_, err := c.Writer.WriteString(prefix)
+	require.NoError(t, err)
+	Relay(c, types.RelayFormatClaude)
+	assert.Equal(t, prefix, response.Body.String())
+	assert.Equal(t, http.StatusOK, response.Code)
+}
+
+func TestTaskSubmissionFailureHidesUpstreamFields(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, status := range []int{http.StatusBadRequest, http.StatusBadGateway} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			const marker = "synthetic-private-upstream-task"
+			original := &taskdto.TaskError{Code: "fail_to_fetch_task", Message: marker, Data: map[string]any{"private": marker}, Error: errors.New(marker), StatusCode: status, NoRetry: true}
+			router := gin.New()
+			router.POST("/submit", func(c *gin.Context) { respondTaskSubmissionError(c, original) })
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/submit", strings.NewReader("{}")))
+			assert.Equal(t, status, recorder.Code)
+			assert.NotContains(t, recorder.Body.String(), marker)
+			assert.Contains(t, recorder.Body.String(), "Upstream request failed")
+			assert.Equal(t, marker, original.Message)
+			assert.ErrorContains(t, original.Error, marker)
+			assert.True(t, original.NoRetry)
+		})
 	}
 }

@@ -38,6 +38,8 @@ export interface ReconciliationBill {
   model_name: string
   quota: number
   amount_usd: number
+  log_count?: number
+  token_total?: number | null
 }
 
 export interface ReconciliationBillsResponse {

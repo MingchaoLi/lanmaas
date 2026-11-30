@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
@@ -129,4 +136,75 @@ test('pagination changes rows, retains the filtered total, and shows the full re
   await resolveNext('bob-filtered', 2000)
   expect(await screen.findByText('bob-filtered')).toBeVisible()
   expect(screen.getByText(/Filtered total/)).toHaveTextContent('2,000.00')
+})
+
+test('renders request counts and distinguishes unavailable historical usage from zero tokens', async () => {
+  const row = {
+    period: '2026-09',
+    model_name: 'test-model',
+    quota: 500000,
+    amount_usd: 1,
+  }
+  const response: ReconciliationBillsResponse = {
+    success: true,
+    data: {
+      page: 1,
+      page_size: 20,
+      total: 3,
+      total_quota: 1500000,
+      total_amount_usd: 3,
+      items: [
+        {
+          ...row,
+          user_id: 7,
+          username: 'alice',
+          log_count: 1200,
+          token_total: 64000,
+        },
+        { ...row, user_id: 8, username: 'bob', log_count: 3, token_total: 0 },
+        {
+          ...row,
+          user_id: 9,
+          username: 'carol',
+          log_count: 2,
+          token_total: null,
+        },
+      ],
+    },
+  }
+  vi.spyOn(api, 'get').mockResolvedValue({ data: response })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  render(
+    <QueryClientProvider client={client}>
+      <SectionPageLayout>
+        <SectionPageLayout.Content>
+          <ReconciliationTable
+            params={{
+              startDate: '2026-09-01',
+              endDate: '2026-09-30',
+              granularity: 'month',
+              page: 1,
+              pageSize: 20,
+            }}
+            onPaginationChange={() => {}}
+          />
+        </SectionPageLayout.Content>
+      </SectionPageLayout>
+    </QueryClientProvider>
+  )
+
+  expect(screen.getByRole('columnheader', { name: 'Requests' })).toBeVisible()
+  expect(
+    screen.getByRole('columnheader', { name: 'Total tokens' })
+  ).toBeVisible()
+  const alice = within(await screen.findByRole('row', { name: /alice/ }))
+  expect(alice.getByRole('cell', { name: '1,200' })).toBeVisible()
+  expect(alice.getByRole('cell', { name: '64,000' })).toBeVisible()
+  const bob = within(screen.getByRole('row', { name: /bob/ }))
+  expect(bob.getByRole('cell', { name: '0' })).toBeVisible()
+  const carol = within(screen.getByRole('row', { name: /carol/ }))
+  expect(carol.getByRole('cell', { name: 'Not available' })).toBeVisible()
 })

@@ -105,7 +105,11 @@ func setupRelayRouterTestDB(t *testing.T) {
 	common.SQLitePath = fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	require.NoError(t, os.Setenv("SQL_DSN", "local"))
+	wasMasterForMigration := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
+	common.IsMasterNode = wasMasterForMigration
 	model.LOG_DB = model.DB
 	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}))
 

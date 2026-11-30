@@ -24,6 +24,9 @@ type ReconciliationDailySummary struct {
 	ModelName reconciliationText `gorm:"size:256;not null;default:'';uniqueIndex:idx_reconciliation_daily_dimension,priority:3;index:idx_reconciliation_daily_model"`
 	LogCount  int64              `gorm:"not null;default:0"`
 	Quota     int64              `gorm:"not null;default:0"`
+	// A NULL total distinguishes an old or incomplete archive from zero tokens.
+	TokenTotal     *int64
+	TokenCheckedAt *int64
 }
 
 func (ReconciliationDailySummary) TableName() string {

@@ -23,11 +23,22 @@ import (
 
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	bedrockruntimeTypes "github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 	"github.com/aws/smithy-go/auth/bearer"
+	"github.com/aws/smithy-go/middleware"
 )
+
+const bedrockRequestIDSource = "aws.bedrock.request_id"
+
+func captureBedrockResultRequestID(c *gin.Context, metadata middleware.Metadata) {
+	if id, ok := awsmiddleware.GetRequestIDMetadata(metadata); ok {
+		service.CaptureUpstreamSDKRequestID(c, id, bedrockRequestIDSource)
+	}
+}
 
 // getAwsErrorStatusCode extracts HTTP status code from AWS SDK error
 func getAwsErrorStatusCode(err error) int {
@@ -47,9 +58,13 @@ func newAwsInvokeContext(parent context.Context) (context.Context, context.Cance
 	return context.WithTimeout(parent, time.Duration(common.RelayTimeout)*time.Second)
 }
 
-func newAwsInvokeError(requestContext context.Context, err error, operation string) *types.NewAPIError {
+func newAwsInvokeError(c *gin.Context, err error, operation string) *types.NewAPIError {
+	var responseError *awshttp.ResponseError
+	if errors.As(err, &responseError) {
+		service.CaptureUpstreamSDKRequestID(c, responseError.ServiceRequestID(), bedrockRequestIDSource)
+	}
 	options := make([]types.NewAPIErrorOptions, 0, 1)
-	if requestContext.Err() != nil {
+	if c.Request.Context().Err() != nil {
 		options = append(options, types.ErrOptionWithSkipRetry())
 	}
 	return types.NewOpenAIError(
@@ -66,6 +81,7 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 
+	httpClient = service.RelayHTTPClient(c, info, httpClient)
 	awsSecret := strings.Split(info.ApiKey, "|")
 	var client *bedrockruntime.Client
 	switch len(awsSecret) {
@@ -234,8 +250,9 @@ func awsHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (*types
 
 	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput))
 	if err != nil {
-		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
+		return newAwsInvokeError(c, err, "InvokeModel"), nil
 	}
+	captureBedrockResultRequestID(c, awsResp.ResultMetadata)
 
 	claudeInfo := &claude.ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
@@ -264,8 +281,9 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 
 	awsResp, err := a.AwsClient.InvokeModelWithResponseStream(ctx, a.AwsReq.(*bedrockruntime.InvokeModelWithResponseStreamInput))
 	if err != nil {
-		return newAwsInvokeError(requestContext, err, "InvokeModelWithResponseStream"), nil
+		return newAwsInvokeError(c, err, "InvokeModelWithResponseStream"), nil
 	}
+	captureBedrockResultRequestID(c, awsResp.ResultMetadata)
 	stream := awsResp.GetStream()
 	defer stream.Close()
 
@@ -322,8 +340,9 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 
 	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput))
 	if err != nil {
-		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
+		return newAwsInvokeError(c, err, "InvokeModel"), nil
 	}
+	captureBedrockResultRequestID(c, awsResp.ResultMetadata)
 
 	// 解析Nova响应
 	var novaResp struct {

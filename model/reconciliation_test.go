@@ -199,6 +199,7 @@ func TestReconciliationArchiveCombinesSummaryAndRawExactlyOnce(t *testing.T) {
 		ModelName: "gpt-5",
 		Period:    "2026-09",
 		Quota:     750,
+		LogCount:  3,
 	}}, monthItems, "daily summary and raw tail must merge into one monthly row")
 
 	rows, err = RebuildReconciliationDailySummary(context.Background(), dayOne.Unix())

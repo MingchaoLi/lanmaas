@@ -72,8 +72,16 @@ func TestReconciliationRelationalMigrationAndUpgrade(t *testing.T) {
 			rows, err := RebuildReconciliationDailySummary(context.Background(), day.Unix())
 			require.NoError(t, err)
 			require.Equal(t, 1, rows)
+			var priorArchive ReconciliationDailySummary
+			require.NoError(t, db.Where("day_start = ?", day.Unix()).Take(&priorArchive).Error)
+			// Reproduce the released reconciliation table before it stored token evidence.
+			require.NoError(t, db.Exec("ALTER TABLE reconciliation_daily_summaries DROP COLUMN token_total").Error)
+			require.NoError(t, db.Exec("ALTER TABLE reconciliation_daily_summaries DROP COLUMN token_checked_at").Error)
 			for range 2 {
 				require.NoError(t, migrateLOGDB(), "restarting must preserve archived data and indexes")
+				var unchangedArchive ReconciliationDailySummary
+				require.NoError(t, db.Where("day_start = ?", day.Unix()).Take(&unchangedArchive).Error)
+				require.Equal(t, priorArchive, unchangedArchive, "legacy rows keep their fees and counts and get nullable token evidence")
 				items, count, sum, queryErr := GetReconciliationBillsPage(context.Background(), filter, 0, 20)
 				require.NoError(t, queryErr)
 				require.Equal(t, raw, items)

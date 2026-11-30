@@ -29,7 +29,11 @@ func TestMultiKeyEnableRestoresOnlyExhaustedChannels(t *testing.T) {
 	t.Setenv("LOG_SQL_DSN", "")
 	common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled = false, false, false
 	common.SQLitePath = filepath.Join(t.TempDir(), "channel.db")
+	wasMasterForMigration := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
+	common.IsMasterNode = wasMasterForMigration
 	database := model.DB
 	sqlDB, err := database.DB()
 	require.NoError(t, err)

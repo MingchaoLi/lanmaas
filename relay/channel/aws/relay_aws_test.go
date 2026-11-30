@@ -22,6 +22,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream/eventstreamapi"
@@ -284,8 +285,75 @@ func TestNewAwsInvokeErrorSkipsRetryOnlyForClientCancellation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := newAwsInvokeError(test.requestContext, test.err, "InvokeModel")
+			c := newAwsTestContext(httptest.NewRecorder(), test.requestContext)
+			err := newAwsInvokeError(c, test.err, "InvokeModel")
 			assert.Equal(t, test.wantSkipRetry, relaytypes.IsSkipRetryError(err))
+		})
+	}
+}
+
+func TestBedrockSDKRetainsUpstreamRequestID(t *testing.T) {
+	const (
+		claudeBody = `{"type":"message","id":"msg_object","model":"claude-test","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":13,"output_tokens":2}}`
+		novaBody   = `{"output":{"message":{"content":[{"text":"ok"}]}},"usage":{"inputTokens":13,"outputTokens":2,"totalTokens":15}}`
+		errorBody  = `{"message":"busy"}`
+	)
+	for _, tc := range []struct {
+		name       string
+		invoke     func(*gin.Context, *relaycommon.RelayInfo, *Adaptor) (*relaytypes.NewAPIError, *dto.Usage)
+		request    any
+		body       string
+		stream     bool
+		status     int
+		upstreamID string
+	}{
+		{"Claude result", awsHandler, newAwsInvokeModelInput(), claudeBody, false, http.StatusOK, "bedrock-claude"},
+		{"Nova result", handleNovaRequest, newAwsInvokeModelInput(), novaBody, false, http.StatusOK, "bedrock-nova"},
+		{"stream result", awsStreamHandler, newAwsStreamInput(), `{"type":"message_stop"}`, true, http.StatusOK, "bedrock-stream"},
+		{"HTTP failure", awsHandler, newAwsInvokeModelInput(), errorBody, false, http.StatusServiceUnavailable, "bedrock-http-error"},
+		{"stream HTTP failure", awsStreamHandler, newAwsStreamInput(), errorBody, true, http.StatusServiceUnavailable, "bedrock-stream-error"},
+		{"invalid SDK ID", awsHandler, newAwsInvokeModelInput(), claudeBody, false, http.StatusOK, strings.Repeat("x", 129)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newAwsTestClient(awsHTTPClientFunc(func(req *http.Request) (*http.Response, error) {
+				if tc.stream && tc.status == http.StatusOK {
+					var body bytes.Buffer
+					if err := writeAwsStreamEvent(&body, tc.body); err != nil {
+						return nil, err
+					}
+					resp := newAwsStreamResponse(req, io.NopCloser(bytes.NewReader(body.Bytes())))
+					resp.Header.Set("X-Amzn-RequestId", tc.upstreamID)
+					return resp, nil
+				}
+				headers := make(http.Header)
+				headers.Set("X-Amzn-RequestId", tc.upstreamID)
+				headers.Set("Content-Type", "application/json")
+				if tc.status != http.StatusOK {
+					headers.Set("X-Amzn-ErrorType", "ServiceUnavailableException")
+				}
+				return &http.Response{StatusCode: tc.status, Header: headers, Body: io.NopCloser(strings.NewReader(tc.body)), Request: req}, nil
+			}))
+			c := newAwsTestContext(httptest.NewRecorder(), t.Context())
+			c.Set(common.RequestIdKey, "lanmaas-id")
+			info := newAwsTestRelayInfo()
+			info.IsStream = tc.stream
+			apiErr, usage := tc.invoke(c, info, &Adaptor{AwsClient: client, AwsReq: tc.request})
+			if tc.status == http.StatusOK {
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+			} else {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tc.status, apiErr.StatusCode)
+				assert.Nil(t, usage)
+			}
+			assert.Equal(t, "lanmaas-id", c.GetString(common.RequestIdKey))
+			if len(tc.upstreamID) > 128 {
+				assert.Empty(t, c.GetString(common.UpstreamRequestIdKey))
+				assert.Empty(t, service.UpstreamRequestIDSource(c))
+			} else {
+				assert.Equal(t, tc.upstreamID, c.GetString(common.UpstreamRequestIdKey))
+				assert.Equal(t, "aws.bedrock.request_id", service.UpstreamRequestIDSource(c))
+			}
 		})
 	}
 }

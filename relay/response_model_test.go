@@ -1,7 +1,9 @@
 package relay
 
 import (
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -248,6 +251,114 @@ func TestResponseModelSharedResponsesAccumulator(t *testing.T) {
 	require.NotNil(t, info.ResponseModel)
 	assert.True(t, info.ResponseModel.Mismatch())
 	assert.Equal(t, "returned", info.ResponseModel.ReturnedModel)
+}
+
+func TestUpstreamUsageDiagnosticsAcrossTextProtocols(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	chat := `{"object":"chat.completion","id":"chatcmpl-object-id","request_id":"vendor-123","model":"upstream","choices":[{"message":{"role":"assistant","content":"sensitive-content"}}]`
+	chatFrame := "data: " + `{"id":"chatcmpl-object-id","request_id":"vendor-123","model":"upstream","choices":[{"index":0,"delta":{"content":"hello"}}]}` + "\n\n"
+	chatStart := "data: " + `{"id":"chatcmpl-object-id","model":"upstream","choices":[{"index":0,"delta":{"content":"hello"}}]}` + "\n\n"
+	chatUsage := "data: " + `{"id":"chatcmpl-object-id","request\u005fid":"vendor-123","choices":[],"\u0075sage":{"prompt_tokens":100,"completion_tokens":2,"total_tokens":102}}` + "\n\n"
+	chatFinish := "data: " + `{"id":"chatcmpl-object-id","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	chatUpstreamError := "data: " + `{"request_id":"vendor-123","error":{"type":"server_error","code":"overloaded","message":"sensitive-content"}}` + "\n\n"
+	chatTrailer := "data: " + `{"id":"chatcmpl-object-id","choices":[],"usage":null}` + "\n\n"
+	claudeStart := "data: " + `{"type":"message_start","request_id":"vendor-123","message":{"id":"msg_object_id","type":"message","model":"upstream","content":[],"usage":{"input_tokens":0,"output_tokens":0}}}` + "\n\n"
+	claudeText := "data: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}` + "\n\n"
+	claudeProgress := "data: " + `{"type":"message_delta","delta":{},"usage":{"output_tokens":1}}` + "\n\n"
+	claudeDelta := "data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"cache_read_input_tokens":100,"cache_creation_input_tokens":null}}` + "\n\n"
+	claudeDeltaWithoutUsage := "data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}` + "\n\n"
+	claudeDeltaWithoutOutput := "data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_read_input_tokens":100}}` + "\n\n"
+	claudeStop := "data: " + `{"type":"message_stop"}` + "\n\n"
+	done := "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, body, adoption, code string
+		localDiagnostic            string
+		contentType                string
+		fields                     []string
+		stream, expectsUsage       bool
+		wantsError, claudeUpstream bool
+		format                     types.RelayFormat
+	}{
+		{name: "converted response uses actual OpenAI usage", body: chat + `,"usage":{"prompt_tokens":100,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":90}}}`, adoption: "openai", format: types.RelayFormatClaude},
+		{name: "OpenAI required field missing", body: chat + `,"usage":{"prompt_tokens":100}}`, code: "required_usage_fields_missing", fields: []string{"completion_tokens"}},
+		{name: "OpenAI invalid usage on parser failure", body: chat + `,"usage":{"prompt_tokens":"sensitive-content","completion_tokens":2}}`, code: "invalid_usage_fields", fields: []string{"prompt_tokens"}, wantsError: true},
+		{name: "explicit negative token count", body: chat + `,"usage":{"prompt_tokens":100,"completion_tokens":-2}}`, code: "invalid_usage_fields", fields: []string{"completion_tokens"}},
+		{name: "OpenAI usage disagrees with total and cache subset", body: chat + `,"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":3,"prompt_tokens_details":{"cached_tokens":15}}}`, code: "invalid_usage_fields", fields: []string{"total_tokens", "prompt_tokens_details.cached_tokens"}},
+		{name: "individually valid counts cannot overflow their sum", body: chat + fmt.Sprintf(`,"usage":{"prompt_tokens":%d,"completion_tokens":1}}`, math.MaxInt), code: "invalid_usage_fields", fields: []string{"prompt_tokens", "completion_tokens"}},
+		{name: "OpenAI stream without usage request", body: chatFrame + done, stream: true},
+		{name: "OpenAI completed without requested usage", body: chatFrame + done, stream: true, expectsUsage: true, code: "usage_missing", fields: []string{"usage"}},
+		{name: "OpenAI truncated stream without usage", body: chatFrame, stream: true, expectsUsage: true},
+		{name: "OpenAI interruption after finish reason", body: chatFrame + chatFinish, stream: true, expectsUsage: true},
+		{name: "earlier provider usage and ID do not become missing usage", body: chatStart + chatFinish + chatUsage + chatTrailer + chatTrailer + done, stream: true, expectsUsage: true, localDiagnostic: "usage_not_selected"},
+		{name: "OpenAI upstream error envelope before DONE", body: chatStart + chatUpstreamError + chatTrailer + chatTrailer + done, stream: true, expectsUsage: true, code: "upstream_error_event", fields: []string{"error"}},
+		{name: "Claude cache arrives in terminal usage", body: claudeStart + claudeDelta + claudeStop, stream: true, format: types.RelayFormatClaude, claudeUpstream: true, adoption: "anthropic"},
+		{name: "Claude initial output zero does not satisfy final usage", body: claudeStart + claudeDeltaWithoutUsage + claudeStop, stream: true, format: types.RelayFormatClaude, claudeUpstream: true, code: "usage_missing", fields: []string{"message_delta.usage"}},
+		{name: "Claude interim delta does not replace final output field", body: claudeStart + claudeProgress + claudeDeltaWithoutOutput + claudeStop, stream: true, format: types.RelayFormatClaude, claudeUpstream: true, code: "required_usage_fields_missing", fields: []string{"message_delta.usage.output_tokens"}},
+		{name: "Claude interrupted without final usage", body: claudeStart + claudeText + claudeDeltaWithoutUsage, stream: true, format: types.RelayFormatClaude, claudeUpstream: true, adoption: "anthropic"},
+		{name: "Claude metadata-only stream is unsuccessful", body: claudeStart + claudeDeltaWithoutUsage, stream: true, format: types.RelayFormatClaude, claudeUpstream: true, adoption: "anthropic", wantsError: true},
+		{name: "Claude JSON error instead of event stream retains request ID", body: `{"request_id":"vendor-123","code":"Throttling","message":"sensitive-content"}`, contentType: "application/json", stream: true, format: types.RelayFormatClaude, claudeUpstream: true, wantsError: true},
+		{name: "Claude full response missing usage", body: `{"id":"msg_object_id","request_id":"vendor-123","type":"message","model":"upstream","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"}`, format: types.RelayFormatClaude, claudeUpstream: true, code: "usage_missing", fields: []string{"usage"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Set(common.RequestIdKey, "lanmaas-123")
+			info := &relaycommon.RelayInfo{
+				RelayFormat: tc.format, RelayMode: relayconstant.RelayModeChatCompletions, IsStream: tc.stream, DisablePing: true, StartTime: time.Now(),
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "upstream"}, UpstreamChatUsageRequested: tc.expectsUsage,
+			}
+			if info.RelayFormat == "" {
+				info.RelayFormat = types.RelayFormatOpenAI
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+			if tc.contentType != "" {
+				resp.Header.Set("Content-Type", tc.contentType)
+			}
+			var apiErr *types.NewAPIError
+			if tc.claudeUpstream {
+				if tc.stream {
+					_, apiErr = claude.ClaudeStreamHandler(c, resp, info)
+				} else {
+					_, apiErr = claude.ClaudeHandler(c, resp, info)
+				}
+			} else if tc.stream {
+				_, apiErr = openai.OaiStreamHandler(c, info, resp)
+			} else {
+				_, apiErr = openai.OpenaiHandler(c, info, resp)
+			}
+			if tc.wantsError {
+				require.NotNil(t, apiErr)
+			} else {
+				require.Nil(t, apiErr)
+			}
+			assert.Equal(t, "lanmaas-123", c.GetString(common.RequestIdKey))
+			assert.Equal(t, "vendor-123", c.GetString(common.UpstreamRequestIdKey))
+			assert.Equal(t, tc.adoption, info.ReportedUsageSemantic)
+			other := model.NewLogOther()
+			service.AppendRelayLogAdminInfo(c, info, other)
+			var stored struct {
+				AdminInfo struct {
+					Issue    *relaycommon.UpstreamUsageIssue `json:"upstream_usage_issue"`
+					IDSource string                          `json:"upstream_request_id_source"`
+					Local    string                          `json:"local_usage_diagnostic"`
+				} `json:"admin_info"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(other.JSONString(), &stored))
+			assert.Equal(t, "response.request_id", stored.AdminInfo.IDSource)
+			assert.Equal(t, tc.localDiagnostic, stored.AdminInfo.Local)
+			assert.NotContains(t, other.JSONString(), "sensitive-content")
+			if tc.code == "" {
+				assert.Nil(t, stored.AdminInfo.Issue)
+				return
+			}
+			require.NotNil(t, stored.AdminInfo.Issue)
+			assert.Equal(t, tc.code, stored.AdminInfo.Issue.Code)
+			assert.Equal(t, tc.fields, stored.AdminInfo.Issue.Fields)
+		})
+	}
 }
 
 func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {

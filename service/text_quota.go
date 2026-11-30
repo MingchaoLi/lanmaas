@@ -387,7 +387,12 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
-func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
+func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) error {
+	if !relayInfo.BeginTextConsumption() {
+		return nil
+	}
+	recorded := false
+	defer func() { relayInfo.FinishTextConsumption(recorded) }()
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
 	if usage == nil {
@@ -445,16 +450,20 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
+	// Funding and token settlement must succeed before reporting a charge.
+	// Failed callbacks release ownership and can be refunded or recovered.
+	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
+		RecordRelayDiagnosticFailure(ctx, "billing_settlement", err)
+		logger.LogError(ctx, common.LogText("billing settlement failed; consume accounting was not committed"))
+		return err
+	}
+
 	if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
-	}
-
-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 
 	logModel := summary.ModelName
@@ -479,6 +488,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other.SetPublic("usage_semantic", "anthropic")
 	} else {
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+		if relayInfo.ReportedUsageSemantic != "" {
+			other.SetPublic("usage_semantic", relayInfo.ReportedUsageSemantic)
+		}
 	}
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
 	if adminRejectReason != "" {
@@ -527,6 +539,34 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 
 	attachQuotaSaturation(ctx, relayInfo, other)
+	// Reporting records the semantic branch actually used for settlement.
+	// A converted request format alone cannot identify cache inclusion: legacy
+	// Claude-derived OpenAI usage keeps cache separate despite that format.
+	statisticsUsage := billingUsage
+	if statisticsUsage == nil {
+		statisticsUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens}
+	}
+	statisticsSemantic := summary.UsageSemantic
+	if isLegacyClaudeDerivedOpenAIUsage(relayInfo, statisticsUsage) {
+		statisticsSemantic = dto.BillingUsageSemanticAnthropic
+	}
+	other.SetPublic("usage_semantic", statisticsSemantic)
+	other.SetPublic("usage_estimated", originUsage == nil || common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) ||
+		(originUsage.BillingUsage != nil && originUsage.BillingUsage.Estimated))
+	statisticsOther := model.NewLogOther()
+	statisticsOther.SetPublic("usage_semantic", statisticsSemantic)
+	statisticsOther.SetPublic("cache_tokens", summary.CacheTokens)
+	statisticsOther.SetPublic("cache_creation_tokens", summary.CacheCreationTokens)
+	statisticsOther.SetPublic("cache_creation_tokens_5m", summary.CacheCreationTokens5m)
+	statisticsOther.SetPublic("cache_creation_tokens_1h", summary.CacheCreationTokens1h)
+	if statisticsSemantic != dto.BillingUsageSemanticAnthropic && statisticsUsage.UsageSource != "" && statisticsUsage.InputTokens > 0 {
+		statisticsOther.SetPublic("input_tokens_total", statisticsUsage.InputTokens)
+	}
+	statisticsLog := model.Log{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, Other: statisticsOther.JSONString()}
+	statistics := statisticsLog.TokenUsageStatistics()
+	if statistics.Version == 1 {
+		other.SetPublic("input_tokens_total", statistics.Input)
+	}
 
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
@@ -543,4 +583,6 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		Other:            other,
 	})
 	relayInfo.PerformanceOutputTokens = int64(summary.CompletionTokens)
+	recorded = true
+	return nil
 }

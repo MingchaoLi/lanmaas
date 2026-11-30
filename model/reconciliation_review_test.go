@@ -77,6 +77,98 @@ func TestReconciliationArchiveMidnightDSTPreservesRawResults(t *testing.T) {
 	require.Equal(t, longModel, items[0].ModelName)
 }
 
+func TestReconciliationTokenBackfillPreservesFeesAndIncompleteTotals(t *testing.T) {
+	db, _ := reconciliationReviewDB(t)
+	now := time.Now()
+	day := common.ReconciliationDateStart(now.Year(), now.Month()-1, 2, time.Local)
+	next := common.ReconciliationNextDay(day)
+	end := common.ReconciliationNextDay(next)
+	logs := []Log{
+		{UserId: 1, Username: "alice", ModelName: "a", Type: LogTypeConsume, CreatedAt: day.Unix() + 1, Quota: 42,
+			PromptTokens: 10, CompletionTokens: 30, Other: `{"usage_semantic":"anthropic","cache_tokens":90}`},
+		{UserId: 2, Username: "bob", ModelName: "b", Type: LogTypeConsume, CreatedAt: day.Unix() + 2, Quota: 16,
+			PromptTokens: 12, CompletionTokens: 5, Other: `{"usage_semantic":"openai"}`},
+		{UserId: 1, Username: "alice", ModelName: "a", Type: LogTypeConsume, CreatedAt: next.Unix() + 1, Quota: 43,
+			PromptTokens: 100, CompletionTokens: 30, Other: `{"usage_semantic":"openai","cache_tokens":90}`},
+	}
+	require.NoError(t, db.Create(&logs).Error)
+	_, err := RebuildReconciliationDailySummary(t.Context(), day.Unix())
+	require.NoError(t, err)
+	require.NoError(t, db.Delete(&Log{}, logs[1].Id).Error, "simulate expired source after archival")
+
+	nextDay, err := FindNextReconciliationTokenDay(t.Context(), day.Unix())
+	require.NoError(t, err)
+	require.Equal(t, day.Unix(), nextDay)
+	result, err := RebuildReconciliationTokenDay(t.Context(), day.Unix(), func(context.Context) string { return "busy" })
+	require.NoError(t, err)
+	require.Equal(t, "busy", result.PauseReason)
+
+	late := Log{UserId: 1, Username: "alice", ModelName: "a", Type: LogTypeConsume, CreatedAt: day.Unix() + 3, Quota: 50}
+	var checks int
+	result, err = RebuildReconciliationTokenDay(t.Context(), day.Unix(), func(context.Context) string {
+		checks++
+		if checks == 2 {
+			require.NoError(t, db.Create(&late).Error)
+		}
+		return ""
+	})
+	require.NoError(t, err)
+	require.Equal(t, "logs_changed_after_cutoff", result.SkippedReason)
+	require.Zero(t, result.RebuiltBuckets)
+	require.NoError(t, db.Delete(&late).Error)
+
+	for range 2 {
+		result, err = RebuildReconciliationTokenDay(t.Context(), day.Unix(), nil)
+		require.NoError(t, err)
+		require.Equal(t, ReconciliationTokenDayResult{RebuiltBuckets: 1, UnmatchedBuckets: 1,
+			SkippedReason: "source_does_not_cover_existing_usage"}, result)
+	}
+	nextDay, err = FindNextReconciliationTokenDay(t.Context(), day.Unix())
+	require.NoError(t, err)
+	require.Zero(t, nextDay, "automatic enrichment must not loop on expired source")
+	filter := dto.ReconciliationFilter{StartTimestamp: day.Unix(), EndTimestamp: next.Unix(), Granularity: "day"}
+	found, count, quota, err := GetReconciliationBillsPage(t.Context(), filter, 0, 20)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, count)
+	require.EqualValues(t, 58, quota)
+	require.EqualValues(t, 1, found[0].LogCount)
+	require.NotNil(t, found[0].TokenTotal)
+	require.EqualValues(t, 130, *found[0].TokenTotal)
+	require.EqualValues(t, 16, found[1].Quota)
+	require.EqualValues(t, 1, found[1].LogCount)
+	require.Nil(t, found[1].TokenTotal)
+
+	filter.EndTimestamp = end.Unix()
+	filter.Granularity = "month"
+	filter.UserID = 1
+	found, err = GetReconciliationBills(t.Context(), filter, 0, 20)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	require.EqualValues(t, 85, found[0].Quota)
+	require.EqualValues(t, 2, found[0].LogCount)
+	require.Nil(t, found[0].TokenTotal, "an unarchived tail must not show a partial monthly total")
+	_, err = RebuildReconciliationDailySummary(t.Context(), next.Unix())
+	require.NoError(t, err)
+	result, err = RebuildReconciliationTokenDay(t.Context(), next.Unix(), nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.RebuiltBuckets)
+	found, err = GetReconciliationBills(t.Context(), filter, 0, 20)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	require.NotNil(t, found[0].TokenTotal)
+	require.EqualValues(t, 260, *found[0].TokenTotal)
+
+	require.NoError(t, db.Delete(&logs[0]).Error)
+	result, err = RebuildReconciliationTokenDay(t.Context(), day.Unix(), nil)
+	require.NoError(t, err)
+	require.Equal(t, 2, result.UnmatchedBuckets)
+	found, err = GetReconciliationBills(t.Context(), filter, 0, 20)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	require.NotNil(t, found[0].TokenTotal)
+	require.EqualValues(t, 260, *found[0].TokenTotal, "later source expiration must not discard verified historical tokens")
+}
+
 func TestReconciliationSQLiteArchiveDoesNotHoldWriterDuringRead(t *testing.T) {
 	db, dsn := reconciliationReviewDB(t)
 	writer, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})

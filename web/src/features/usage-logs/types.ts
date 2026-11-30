@@ -116,12 +116,23 @@ export interface ToolSurchargeItem {
 
 export interface LogOtherData {
   admin_info?: {
+    relay_attempts?: Record<string, unknown>[]
+    relay_diagnostic_capture?: string
+    relay_diagnostic_node?: string
+    relay_omitted_exchanges?: number
     request_policy?: PolicyEvent[]
     is_multi_key?: boolean
     multi_key_index?: number
     use_channel?: number[]
     local_count_tokens?: boolean
     usage_billing_path?: UsageBillingPath | string
+    upstream_usage_issue?: {
+      protocol: string
+      code: string
+      fields?: string[]
+    }
+    upstream_request_id_source?: string
+    upstream_request_id_alternates?: { id: string; source: string }[]
     channel_affinity?: ChannelAffinityInfo
     // Top-up audit fields (type=1, admin only)
     payment_method?: string
@@ -448,6 +459,50 @@ export interface GetLogsResponse {
     page: number
     page_size: number
   }
+}
+
+export interface AnomalyLogRecord {
+  id: number
+  created_at: number
+  request_id: string
+  upstream_request_id?: string
+  upstream_request_id_source?: string
+  upstream_request_id_alternates?: { id: string; source: string }[]
+  attempt?: number
+  channel_id?: number
+  model_name?: string
+  kind?: string
+  status_code?: number
+  upstream_status_code?: number
+  client_status_code?: number
+  stream_end_reason?: string
+  error_code?: string
+  protocol?: string
+  issue_code?: string
+  affected_fields?: string[]
+}
+
+export interface CapturedMessage {
+  method?: string
+  path?: string
+  status_code?: number
+  headers?: Record<string, string | string[]> | null
+  body?: string | null
+  body_complete?: boolean
+  body_truncated?: boolean
+  body_redacted?: boolean
+  body_omitted_reason?: string
+}
+
+export interface AnomalyLogDetail extends AnomalyLogRecord {
+  payload?: {
+    client_request?: CapturedMessage | null
+    upstream_request?: CapturedMessage | null
+    upstream_response?: CapturedMessage | null
+    upstream_anomaly_frame?: CapturedMessage | null
+    client_response?: CapturedMessage | null
+    client_response_unavailable_reason?: string
+  } | null
 }
 
 export interface GetLogStatsParams {

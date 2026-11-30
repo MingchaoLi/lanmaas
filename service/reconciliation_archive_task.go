@@ -72,8 +72,12 @@ func StartReconciliationArchiveTask() {
 		}
 		gopool.Go(func() {
 			logger.LogInfo(context.Background(), "reconciliation daily archive task started")
+			policy := &dashboardTokenBackfillHandler{}
 			for {
 				worked := runReconciliationArchiveOnce()
+				if !common.GetEnvOrDefaultBool("HISTORY_RECALC_DEDICATED", false) {
+					runReconciliationTokenArchive(context.Background(), policy.loadPolicy())
+				}
 				delay := reconciliationArchiveIdleDelay
 				if worked {
 					delay = reconciliationArchiveActiveDelay
@@ -116,4 +120,26 @@ func runReconciliationArchiveOnce() bool {
 	}
 	logger.LogInfo(ctx, fmt.Sprintf("reconciliation archive: completed %s, rows=%d", target.Format(time.DateOnly), rows))
 	return true
+}
+
+func runReconciliationTokenArchive(parent context.Context, policy dashboardTokenBackfillLoadPolicy) {
+	if !policy.allows(time.Now()) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, reconciliationArchiveDayTimeout)
+	defer cancel()
+	guard, reason := dashboardTokenBackfillLoadGuard(ctx, policy)
+	if guard == nil || reason != "" {
+		return
+	}
+	// Older archival dates are filled by the explicit historical task. Check
+	// the recent tail so a brief interruption of the daily archive can recover.
+	recent := reconciliationReadyThrough(time.Now()).AddDate(0, 0, -6)
+	day, err := model.FindNextReconciliationTokenDay(ctx, recent.Unix())
+	if err == nil && day != 0 {
+		_, err = model.RebuildReconciliationTokenDay(ctx, day, guard)
+	}
+	if err != nil {
+		logger.LogWarn(ctx, common.LogText("reconciliation token archive failed: %v", err))
+	}
 }

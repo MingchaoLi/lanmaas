@@ -1,10 +1,12 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -93,4 +95,10 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 		return PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
 	}
 	return nil
+}
+
+// BillingSettlementError is safe for clients and ordinary logs. The underlying
+// database failure is retained only by the request's controlled diagnostics.
+func BillingSettlementError(c *gin.Context) *types.NewAPIError {
+	return types.NewError(errors.New(i18n.T(c, i18n.MsgQuotaSettlementFailed)), types.ErrorCode("billing_settlement_failed"), types.ErrOptionWithStatusCode(http.StatusInternalServerError), types.ErrOptionWithSkipRetry())
 }

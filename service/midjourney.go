@@ -334,7 +334,7 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 	if err != nil {
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "create_request_failed", http.StatusInternalServerError), nullBytes, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	// 使用带有超时的 context 创建新的请求
 	req = req.WithContext(ctx)
 	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
@@ -345,9 +345,9 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		req.Header.Set("mj-api-secret", auth)
 	}
 	defer cancel()
-	resp, err := GetHttpClient().Do(req)
+	resp, err := RelayHTTPClientForContext(c.Request.Context(), GetHttpClient()).Do(req)
 	if err != nil {
-		common.SysLog(common.LogText("do request failed: %s", err.Error()))
+		RecordRelayDiagnosticFailure(c, "midjourney_request", err)
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "do_request_failed", http.StatusInternalServerError), nullBytes, err
 	}
 	statusCode := resp.StatusCode
@@ -369,7 +369,7 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "read_response_body_failed", statusCode), nullBytes, err
 	}
 	CloseResponseBodyGracefully(resp)
-	logger.LogDebug(c, "midjourney response body: %s", responseBody)
+	logger.LogDebug(c, "Midjourney response received: status=%d bytes=%d", statusCode, len(responseBody))
 	if len(responseBody) == 0 {
 		return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "empty_response_body", statusCode), responseBody, nil
 	} else {
@@ -377,13 +377,26 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		if err != nil {
 			err2 := common.Unmarshal(responseBody, &midjourneyUploadsResponse)
 			if err2 != nil {
-				return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "unmarshal_response_body_failed", statusCode), responseBody, err
+				RecordRelayDiagnosticFailure(c, "midjourney_response", errors.New(string(responseBody)))
+				return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "unmarshal_response_body_failed", statusCode), nullBytes, err
 			}
 		}
 	}
-	//for k, v := range resp.Header {
-	//	c.Writer.Header().Set(k, v[0])
-	//}
+	properties, _ := midjResponse.Properties.(map[string]any)
+	accepted := statusCode == http.StatusOK && (midjResponse.Code == 1 || midjResponse.Code == 21 || midjResponse.Code == 22) && properties["status"] != "FAILURE"
+	if !accepted {
+		RecordRelayDiagnosticFailure(c, "midjourney_response", errors.New(string(responseBody)))
+		midjResponse.Description = "Upstream request failed"
+		midjResponse.Result = ""
+		midjResponse.Properties = nil
+		if properties["status"] == "FAILURE" {
+			midjResponse.Properties = map[string]any{"status": "FAILURE"}
+		}
+		responseBody, err = common.Marshal(midjResponse)
+		if err != nil {
+			return MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "marshal_response_body_failed", statusCode), nullBytes, err
+		}
+	}
 	return &dto.MidjourneyResponseWithStatusCode{
 		StatusCode: statusCode,
 		Response:   midjResponse,

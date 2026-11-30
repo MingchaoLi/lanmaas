@@ -56,8 +56,23 @@ func main() {
 		logger.LogError(nil, message)
 	})
 	kitutil.SetSystemErrorLogging(common.SysError)
+	if os.Getenv("NODE_TYPE") == "history-worker" {
+		common.InitEnv()
+		common.IsMasterNode = false
+		logger.SetupLogger()
+		if err := model.InitHistoryWorkerDatabases(); err != nil {
+			common.FatalLog(common.LogText("failed to initialize history worker databases: %v", err))
+			return
+		}
+		defer model.CloseDB()
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		service.RunHistoryWorker(ctx)
+		return
+	}
 
 	err := InitResources()
+	defer model.CloseQuotaDataStorage()
 	if err != nil {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
@@ -240,10 +255,31 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+		_ = srv.Close()
+	}
+	model.WaitForQuotaDataRequests()
+	if common.GetEnvOrDefaultBool("RELAY_ANOMALY_CAPTURE_ENABLED", true) && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		flushCtx, finishFlush := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := service.FlushRelayAnomalyWrites(flushCtx); err != nil {
+			common.SysError(common.LogText("relay anomaly flush interrupted: %v", err))
+		}
+		finishFlush()
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
-		model.SaveQuotaDataCache()
+		for {
+			if err := model.SaveQuotaDataCache(); err == nil {
+				break
+			} else {
+				common.SysError(common.LogText("dashboard drain failed; retained durable batches: %v", err))
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	evidenceCtx, evidenceCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer evidenceCancel()
+	if err := service.DrainRelayEvidence(evidenceCtx); err != nil {
+		common.SysError(common.LogText("relay evidence drain failed: %v", err))
 	}
 	common.SysLog(common.LogText("server exited"))
 }
@@ -310,6 +346,7 @@ func InitResources() error {
 	ratio_setting.InitRatioSettings()
 
 	service.InitHttpClient()
+	service.InitRelayDiagnosticStore()
 
 	// Initialize SQL Database
 	err = model.InitDB()

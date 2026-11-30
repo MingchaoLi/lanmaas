@@ -35,10 +35,12 @@ import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { AnomalyLookupDialog } from '../dialogs/anomaly-lookup-dialog'
 import { ExportLogsDialog } from '../dialogs/export-logs-dialog'
 import { UsageLogsProvider } from '../usage-logs-provider'
 
@@ -89,6 +91,9 @@ function renderExport(options: {
     component: () => (
       <UsageLogsProvider>
         <h1>Common Logs</h1>
+        <AnomalyLookupDialog
+          initialRequestId={String(options.search.requestId ?? '')}
+        />
         <ExportLogsDialog />
       </UsageLogsProvider>
     ),
@@ -143,6 +148,63 @@ it('keeps Export for administrators when user export is off', async () => {
   })
 
   expect(await screen.findByRole('button', { name: 'Export' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Anomaly payloads' })).toBeNull()
+})
+
+it('opens a capture by Lanmaas request ID when no normal log or upstream ID exists', async () => {
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              id: 33,
+              request_id: 'orphan-request',
+              attempt: 1,
+              channel_id: 15,
+            },
+          ],
+          total: 1,
+        },
+      },
+    })
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          id: 33,
+          request_id: 'orphan-request',
+          payload: { upstream_response: { body: 'upstream diagnostic' } },
+        },
+      },
+    })
+  const user = userEvent.setup()
+  renderExport({
+    role: ROLE.SUPER_ADMIN,
+    search: { requestId: 'orphan-request' },
+  })
+  await user.click(
+    await screen.findByRole('button', { name: 'Anomaly payloads' })
+  )
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByLabelText('Request ID')).toHaveValue('orphan-request')
+  expect(get).not.toHaveBeenCalled()
+  await user.click(dialog.getByRole('button', { name: 'Search' }))
+  await user.click(
+    await dialog.findByRole('combobox', { name: 'Select a captured attempt' })
+  )
+  await user.click(
+    await screen.findByRole('option', { name: 'Attempt 1 · Channel 15' })
+  )
+  expect(await dialog.findByText('upstream diagnostic')).toBeVisible()
+  expect(get).toHaveBeenCalledWith(
+    '/api/log/anomalies?request_id=orphan-request&p=1&page_size=20',
+    expect.anything()
+  )
+  expect(get).toHaveBeenCalledWith('/api/log/anomalies/33', expect.anything())
+  get.mockRestore()
 })
 
 it('blocks a range longer than the configured limit before any request', async () => {
@@ -194,22 +256,35 @@ it('downloads the streamed logs of the current filters as CSV', async () => {
   const success = vi.spyOn(toast, 'success')
   const user = userEvent.setup()
   const range = recentRange()
-  renderExport({ role: ROLE.USER, search: { ...range, model: 'gpt-4o' } })
+  renderExport({
+    role: ROLE.USER,
+    search: {
+      ...range,
+      model: 'gpt-4o',
+      token: 'prod',
+      requestId: 'req-2',
+      upstreamRequestId: 'upstream-2',
+    },
+  })
 
   await user.click(await screen.findByRole('button', { name: 'Export' }))
-  await user.click(
-    within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
-  )
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.queryByRole('combobox', { name: 'Export format' })).toBeNull()
+  await user.click(dialog.getByRole('button', { name: 'Export' }))
 
   await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
   const [url] = fetchSpy.mock.calls[0]
   const params = new URL(String(url), 'http://localhost').searchParams
   expect(String(url)).toMatch(/^\/api\/log\/self\/export\?/)
   expect(params.get('model_name')).toBe('gpt-4o')
+  expect(params.get('token_name')).toBe('prod')
+  expect(params.get('request_id')).toBe('req-2')
+  expect(params.get('upstream_request_id')).toBe('upstream-2')
   expect(params.get('start_timestamp')).toBe(
     String(Math.floor(range.startTime / 1000))
   )
   expect(params.has('p')).toBe(false)
+  expect(params.has('summary_by')).toBe(false)
   const file = createObjectURL.mock.calls[0][0]
   const bytes = new Uint8Array(await file.arrayBuffer())
   expect(bytes.subarray(0, 3)).toEqual(new Uint8Array([0xef, 0xbb, 0xbf]))
@@ -219,6 +294,127 @@ it('downloads the streamed logs of the current filters as CSV', async () => {
   expect(rows[2]).toContain('"req-1"')
   expect(success).toHaveBeenCalledWith('Exported 2 logs')
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+})
+
+it('exports anomaly metadata across log types for admins', async () => {
+  const fetchSpy = mockExportResponse([
+    {
+      created_at: 1760000000,
+      id: 1,
+      kind: 'usage',
+      attempt: 2,
+      model_name: 'glm-5.3-flash',
+      channel_id: 12,
+      request_id: 'gateway-1',
+      upstream_request_id: 'upstream-2',
+      upstream_request_id_source: 'response.request_id',
+      upstream_request_id_alternates: [
+        { id: 'proxy-3', source: 'X-Request-Id' },
+      ],
+      upstream_status_code: 200,
+      client_status_code: 500,
+      status_code: 500,
+      error_code: 'bad_response_body',
+      stream_end_reason: 'handler_stop',
+      protocol: 'openai',
+      issue_code: 'missing_fields',
+      affected_fields: ['prompt_tokens', 'completion_tokens'],
+    },
+    { success: true, data: { count: 1 } },
+  ])
+  const range = recentRange()
+  renderExport({
+    role: ROLE.ADMIN,
+    search: {
+      ...range,
+      type: '5',
+      model: 'glm-5.3-flash',
+      channel: '12',
+      username: 'alice',
+      requestId: 'gateway-1',
+      upstreamRequestId: 'upstream-2',
+    },
+  })
+
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Export' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await user.click(dialog.getByRole('combobox', { name: 'Export format' }))
+  const anomalies = await screen.findByRole('option', {
+    name: 'Request anomalies',
+  })
+  expect(screen.getByRole('option', { name: 'Detailed logs' })).toBeVisible()
+  expect(screen.getAllByRole('option')).toHaveLength(2)
+  await user.click(anomalies)
+  await user.click(dialog.getByRole('button', { name: 'Export' }))
+
+  await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+  const url = new URL(String(fetchSpy.mock.calls[0][0]), 'http://localhost')
+  expect(url.pathname).toBe('/api/log/anomalies/export')
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    model_name: 'glm-5.3-flash',
+    channel: '12',
+    username: 'alice',
+    request_id: 'gateway-1',
+    upstream_request_id: 'upstream-2',
+    start_timestamp: String(Math.floor(range.startTime / 1000)),
+    end_timestamp: String(Math.floor(range.endTime / 1000)),
+  })
+  const csv = await createObjectURL.mock.calls[0][0].text()
+  const rows = csv.trimEnd().split('\r\n')
+  expect(rows).toEqual([
+    '"Time (UTC)","Model","Channel","Request ID","Upstream Request ID","Upstream Request ID Source","Other Request IDs","Attempt","Type","Status Code","Upstream Status Code","Client Status Code","Gateway Error Code","End Reason","Protocol","Issue code","Affected fields"',
+    `"${new Date(1760000000 * 1000).toISOString()}","glm-5.3-flash","#12","gateway-1","upstream-2","response.request_id","X-Request-Id=proxy-3","2","usage","500","200","500","bad_response_body","handler_stop","openai","missing_fields","prompt_tokens, completion_tokens"`,
+  ])
+})
+
+it('refuses to download a normal log as an anomaly', async () => {
+  mockExportResponse([
+    { created_at: 1760000000, type: 2, request_id: 'normal', other: '{}' },
+    { success: true, data: { count: 1 } },
+  ])
+  const error = vi.spyOn(toast, 'error')
+  renderExport({ role: ROLE.ADMIN, search: recentRange() })
+
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Export' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await user.click(dialog.getByRole('combobox', { name: 'Export format' }))
+  await user.click(
+    await screen.findByRole('option', { name: 'Request anomalies' })
+  )
+  await user.click(dialog.getByRole('button', { name: 'Export' }))
+
+  await waitFor(() =>
+    expect(error).toHaveBeenCalledWith('Failed to export logs')
+  )
+  expect(createObjectURL).not.toHaveBeenCalled()
+})
+
+it('limits anomaly export to 31 days and offers the current month preset', async () => {
+  const user = userEvent.setup()
+  renderExport({
+    role: ROLE.ADMIN,
+    search: { startTime: Date.now() - 32 * DAY_MS, endTime: Date.now() },
+  })
+
+  await user.click(await screen.findByRole('button', { name: 'Export' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByRole('button', { name: 'Export' })).toBeEnabled()
+  await user.click(dialog.getByRole('combobox', { name: 'Export format' }))
+  await user.click(
+    await screen.findByRole('option', { name: 'Request anomalies' })
+  )
+  expect(dialog.getByRole('alert')).toHaveTextContent(
+    'The time range cannot exceed 31 days'
+  )
+  expect(dialog.getByRole('button', { name: 'Export' })).toBeDisabled()
+  await user.click(dialog.getByRole('button', { name: /\d{4}-.* ~ / }))
+  expect(await screen.findByRole('button', { name: '7 Days' })).toBeVisible()
+  expect(screen.getByRole('button', { name: '30 Days' })).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Current month' }))
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(dialog.getByRole('button', { name: 'Export' })).toBeEnabled()
 })
 
 it('reports a server refusal and keeps the dialog open without a download', async () => {

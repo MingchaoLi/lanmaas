@@ -85,7 +85,11 @@ func initModelListColumnNames(t *testing.T) {
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	require.NoError(t, os.Setenv("SQL_DSN", "local"))
 
+	wasMasterForMigration := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
+	common.IsMasterNode = wasMasterForMigration
 	if model.DB != nil {
 		sqlDB, err := model.DB.DB()
 		if err == nil {

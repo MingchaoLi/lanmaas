@@ -323,7 +323,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			adaptor.Init(info)
 			target, dialErr := relaychannel.DoWssRequest(adaptor, c, info, nil)
 			if dialErr != nil {
-				apiErr = service.NormalizeViolationFeeError(types.NewError(dialErr, types.ErrorCodeDoRequestFailed))
+				apiErr = service.NormalizeViolationFeeError(types.NewError(dialErr, types.ErrorCodeDoRequestFailed), info.ChannelType)
 				service.ResetStatusCode(apiErr, c.GetString("status_code_mapping"))
 				info.LastError = apiErr
 				decision := service.DecideRelayRetry(c, apiErr, common.RetryTimes-retry.GetRetry())
@@ -388,8 +388,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if incoming.err != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, incoming.err)
 				state.closeCode, state.closeReason = websocket.CloseInternalServerErr, "upstream connection closed"
-				ConsumeResponsesQuota(c, info, accumulator.Finish())
-				return nil
+				return ConsumeResponsesQuota(c, info, accumulator.Finish())
 			}
 			info.SetFirstResponseTime()
 			var event struct {
@@ -442,8 +441,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						if ambiguous {
 							state.closeCode = websocket.CloseInternalServerErr
 						}
-						ConsumeResponsesQuota(c, info, accumulator.Finish())
-						return nil
+						return ConsumeResponsesQuota(c, info, accumulator.Finish())
 					}
 					if rejection.Error == nil {
 						// An error frame without an error object still describes the
@@ -475,8 +473,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = &incoming
-				ConsumeResponsesQuota(c, info, accumulator.Finish())
-				return nil
+				return ConsumeResponsesQuota(c, info, accumulator.Finish())
 			}
 			if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 				s.shutdown(websocket.CloseInternalServerErr, "")
@@ -504,12 +501,10 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		case <-idle.C:
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, context.DeadlineExceeded)
 			state.closeCode, state.closeReason = websocket.CloseInternalServerErr, "upstream response timed out"
-			ConsumeResponsesQuota(c, info, accumulator.Finish())
-			return nil
+			return ConsumeResponsesQuota(c, info, accumulator.Finish())
 		case <-s.ctx.Done():
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, s.ctx.Err())
-			ConsumeResponsesQuota(c, info, accumulator.Finish())
-			return nil
+			return ConsumeResponsesQuota(c, info, accumulator.Finish())
 		}
 	}
 }

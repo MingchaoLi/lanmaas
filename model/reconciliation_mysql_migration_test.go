@@ -66,7 +66,7 @@ log_count bigint NOT NULL DEFAULT 0, quota bigint NOT NULL DEFAULT 0,
 UNIQUE KEY idx_reconciliation_daily_dimension (day_start, user_id, model_name),
 KEY idx_reconciliation_daily_model (model_name)
 ) ENGINE=InnoDB ROW_FORMAT=COMPACT`).Error)
-				require.NoError(t, db.Create(&ReconciliationDailySummary{DayStart: day.Unix(), UserID: 1, Username: "alice", ModelName: "model-a", LogCount: 1, Quota: 11}).Error)
+				require.NoError(t, db.Omit("TokenTotal", "TokenCheckedAt").Create(&ReconciliationDailySummary{DayStart: day.Unix(), UserID: 1, Username: "alice", ModelName: "model-a", LogCount: 1, Quota: 11}).Error)
 			}
 			require.NoError(t, migrateReconciliationTables(db))
 			for _, column := range []string{"username", "model_name"} {

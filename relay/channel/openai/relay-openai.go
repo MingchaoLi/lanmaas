@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -18,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/tokenkit"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
@@ -121,22 +123,37 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
+	usageObservation := service.NewOpenAIChatUsageObservation()
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+				service.CaptureRelayAnomalyFrame(c, lastStreamData)
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
 				sr.Error(err)
 			}
 		}
 		if len(data) > 0 {
+			usageObservation.ObserveOpenAIStreamFrame(c, data)
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
 			}
 
 			lastStreamData = data
-			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
-			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
+			streamResponse, err := observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			switch info.RelayMode {
+			case relayconstant.RelayModeChatCompletions:
+				if err == nil {
+					info.ObserveResponseModel(streamResponse.Model)
+					err = ProcessStreamResponse(streamResponse, &responseTextBuilder, &toolCount)
+				}
+			case relayconstant.RelayModeCompletions:
+				err = processCompletionsTokenData(data, &responseTextBuilder)
+			default:
+				err = nil
+			}
+			if err != nil {
+				service.CaptureRelayAnomalyFrame(c, data)
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
 				sr.Error(err)
 			}
@@ -175,6 +192,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	outcome := info.StreamStatus.OutcomeSnapshot()
+	// finish_reason precedes the upstream usage event and [DONE]. A stream
+	// that ends at finish_reason can still have lost the final usage event.
+	complete := outcome.EndReason == relaycommon.StreamEndReasonDone && !outcome.HasErrors && outcome.Response != relaycommon.ResponseOutcomeFailed
+	usageObservation.RecordOpenAIStream(info, complete, info.UpstreamChatUsageRequested, containStreamUsage)
+	if info.UpstreamUsageIssue != nil {
+		service.CaptureRelayAnomalyFrame(c, usageFrame)
+	}
+
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		if shouldSendLastResp {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
@@ -199,10 +225,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 // observeStreamChoices collects billable function call names and records the
 // finish reason facts used by health sampling from one parsed chunk.
-func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) {
+func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) (dto.ChatCompletionsStreamResponse, error) {
 	var streamResponse dto.ChatCompletionsStreamResponse
 	if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-		return
+		return streamResponse, err
 	}
 	for _, choice := range streamResponse.Choices {
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
@@ -247,6 +273,7 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			*names = append(*names, name)
 		}
 	}
+	return streamResponse, nil
 }
 
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -254,6 +281,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	var simpleResponse dto.OpenAITextResponse
 	responseBody, err := io.ReadAll(resp.Body)
+	service.CaptureUpstreamRequestIDFromBody(c, responseBody)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
@@ -268,6 +296,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 		if enterpriseResponse.Success {
 			responseBody = enterpriseResponse.Data
+			service.CaptureUpstreamRequestIDFromBody(c, responseBody)
 		} else {
 			logger.LogError(c, common.LogText("openrouter enterprise response success=false, data: %s", enterpriseResponse.Data))
 			return nil, types.NewOpenAIError(fmt.Errorf("openrouter response success=false"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
@@ -275,13 +304,17 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	err = common.Unmarshal(responseBody, &simpleResponse)
+	usageObservation := service.NewOpenAIChatUsageObservation()
+	usageObservation.Observe(gjson.GetBytes(responseBody, "usage"))
 	if err != nil {
+		usageObservation.Record(info, false, false)
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
 	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
+	usageObservation.Record(info, true, simpleResponse.Object == "chat.completion" || simpleResponse.Object == "text_completion")
 
 	info.ObserveResponseModel(simpleResponse.Model)
 	for _, choice := range simpleResponse.Choices {
@@ -319,6 +352,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			TotalTokens:      info.GetEstimatePromptTokens() + completionTokens,
 		}
 		simpleResponse.Usage = *fallbackUsage
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		usageModified = true
 	}
 

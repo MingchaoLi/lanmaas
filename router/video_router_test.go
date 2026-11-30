@@ -26,7 +26,11 @@ func TestGetOpenAIVideoRouteRendersJimengTask(t *testing.T) {
 	common.IsMasterNode = false
 	common.RedisEnabled = false
 	t.Setenv("SQL_DSN", "")
+	wasMasterForMigration := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
+	common.IsMasterNode = wasMasterForMigration
 	database := model.DB
 	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Task{}))
 	t.Cleanup(func() {

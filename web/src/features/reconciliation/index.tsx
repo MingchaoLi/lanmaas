@@ -29,6 +29,7 @@ import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { exportReconciliationBills } from './api'
+import { ReconciliationBackfillDialog } from './components/reconciliation-backfill-dialog'
 import { ReconciliationFilters } from './components/reconciliation-filters'
 import { ReconciliationTable } from './components/reconciliation-table'
 import type {
@@ -132,6 +133,7 @@ export function Reconciliation() {
     <SectionPageLayout>
       <SectionPageLayout.Title>{t('Reconciliation')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
+        <ReconciliationBackfillDialog />
         <Button onClick={handleExport} disabled={isExporting}>
           {isExporting ? (
             <Spinner data-icon='inline-start' />

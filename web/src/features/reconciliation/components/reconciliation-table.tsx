@@ -28,8 +28,10 @@ import { useTranslation } from 'react-i18next'
 import { DataTableColumnHeader, DataTablePage } from '@/components/data-table'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
+import { toIntlLocale } from '@/i18n/languages'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
+import { formatNumber } from '@/lib/format'
 
 import { getReconciliationBills } from '../api'
 import { reconciliationBillsQueryOptions } from '../queries'
@@ -44,7 +46,8 @@ export function ReconciliationTable({
   params,
   onPaginationChange,
 }: ReconciliationTableProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [totalAmountUSD, setTotalAmountUSD] = useState<number | null>(null)
   const { data, isLoading, isFetching, isSuccess, isFetchedAfterMount } =
     useQuery(reconciliationBillsQueryOptions(params, getReconciliationBills))
@@ -134,8 +137,44 @@ export function ReconciliationTable({
         ),
         meta: { label: t('Fee'), mobileBadge: true },
       },
+      {
+        accessorKey: 'log_count',
+        enableSorting: false,
+        header: ({ column }) => (
+          <DataTableColumnHeader
+            column={column}
+            title={t('Requests')}
+            className='justify-end text-right'
+          />
+        ),
+        cell: ({ row }) => (
+          <div className='text-right tabular-nums'>
+            {formatNumber(row.original.log_count, locale)}
+          </div>
+        ),
+        meta: { label: t('Requests') },
+      },
+      {
+        accessorKey: 'token_total',
+        enableSorting: false,
+        header: ({ column }) => (
+          <DataTableColumnHeader
+            column={column}
+            title={t('Total tokens')}
+            className='justify-end text-right'
+          />
+        ),
+        cell: ({ row }) => (
+          <div className='text-right tabular-nums'>
+            {row.original.token_total == null
+              ? t('Not available')
+              : formatNumber(row.original.token_total, locale)}
+          </div>
+        ),
+        meta: { label: t('Total tokens') },
+      },
     ],
-    [t]
+    [locale, t]
   )
 
   const table = useReactTable({

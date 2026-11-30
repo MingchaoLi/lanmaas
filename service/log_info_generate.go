@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/base64"
+	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -70,8 +71,24 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	if ctx == nil || other == nil {
 		return
 	}
-	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
 	if relayInfo != nil {
+		RecordRelayDiagnosticStream(ctx, relayInfo.StreamStatus)
+	}
+	AppendRelayDiagnostics(ctx, other)
+	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
+	if source := UpstreamRequestIDSource(ctx); source != "" {
+		other.SetAdmin("upstream_request_id_source", source)
+	}
+	if alternates, exists := ctx.Get(upstreamRequestIDAlternatesKey); exists && alternates != nil {
+		other.SetAdmin("upstream_request_id_alternates", alternates)
+	}
+	if relayInfo != nil {
+		if issue := relayInfo.UpstreamUsageIssue; issue != nil {
+			other.SetAdmin("upstream_usage_issue", issue)
+		}
+		if relayInfo.LocalUsageDiagnostic != "" {
+			other.SetAdmin("local_usage_diagnostic", relayInfo.LocalUsageDiagnostic)
+		}
 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
 			other.SetAdmin("billing_model", billingModel)
 		}
@@ -122,6 +139,17 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	}
 
 	AppendRelayLogAdminInfo(ctx, relayInfo, other)
+	if ctx != nil && relayInfo.UpstreamUsageIssue != nil {
+		channelID := common.GetContextKeyInt(ctx, constant.ContextKeyChannelId)
+		if relayInfo.ChannelMeta != nil {
+			channelID = relayInfo.ChannelId
+		}
+		statusCode := http.StatusOK
+		if ctx.Writer != nil {
+			statusCode = ctx.Writer.Status()
+		}
+		logUpstreamUsageAnomaly(ctx, channelID, statusCode, relayInfo.UpstreamUsageIssue)
+	}
 	AppendResponseModelLogInfo(relayInfo, other)
 	appendRequestPath(ctx, relayInfo, other)
 	appendRequestConversionChain(relayInfo, other)
@@ -157,28 +185,22 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		return
 	}
 	ss := relayInfo.StreamStatus
+	outcome := ss.OutcomeSnapshot()
+	normal := outcome.EndReason == relaycommon.StreamEndReasonDone || outcome.EndReason == relaycommon.StreamEndReasonEOF || outcome.EndReason == relaycommon.StreamEndReasonHandlerStop
 	status := "ok"
-	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() {
+	if !normal || outcome.HasErrors || outcome.Response == relaycommon.ResponseOutcomeFailed {
 		status = "error"
 	}
-	streamInfo := map[string]any{
-		"status":     status,
-		"end_reason": string(ss.EndReason),
+	streamInfo := map[string]any{"status": status, "end_reason": string(outcome.EndReason)}
+	if outcome.Response != "" {
+		streamInfo["response_status"] = string(outcome.Response)
 	}
-	if outcome := ss.ResponseOutcome(); outcome != "" {
-		streamInfo["response_status"] = outcome
+	if count := ss.TotalErrorCount(); count > 0 {
+		streamInfo["error_count"] = count
 	}
-	if ss.EndError != nil {
-		streamInfo["end_error"] = ss.EndError.Error()
-	}
-	if ss.ErrorCount > 0 {
-		streamInfo["error_count"] = ss.ErrorCount
-		messages := make([]string, 0, len(ss.Errors))
-		for _, e := range ss.Errors {
-			messages = append(messages, e.Message)
-		}
-		streamInfo["errors"] = messages
-	}
+	// Upstream exception strings may contain request content or credentials.
+	// Their bounded, redacted originals belong exclusively to root evidence.
+
 	other.SetPublic("stream_status", streamInfo)
 }
 

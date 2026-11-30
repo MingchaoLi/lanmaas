@@ -28,6 +28,8 @@ export interface QuotaDataItem {
   username?: string
   model_name?: string
   created_at: number
+  token_usage_version?: number
+  legacy_count?: number
   token_used?: number
   count?: number
   quota?: number
@@ -43,6 +45,8 @@ export interface FlowQuotaDataItem {
   channel_id?: number
   channel_name?: string
   model_name?: string
+  token_usage_version?: number
+  legacy_count?: number
   token_used?: number
   count?: number
   quota?: number

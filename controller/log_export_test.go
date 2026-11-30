@@ -1,22 +1,30 @@
 package controller
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +34,12 @@ import (
 // callLogHandler runs a log handler as the given user and returns the JSON
 // lines of the response.
 func callLogHandler(t *testing.T, handler gin.HandlerFunc, userId int, role int, query string) []map[string]any {
+	t.Helper()
+	lines, _ := callLogHandlerWithStatus(t, handler, userId, role, query)
+	return lines
+}
+
+func callLogHandlerWithStatus(t *testing.T, handler gin.HandlerFunc, userId int, role int, query string) ([]map[string]any, int) {
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
@@ -39,7 +53,7 @@ func callLogHandler(t *testing.T, handler gin.HandlerFunc, userId int, role int,
 		require.NoError(t, common.UnmarshalJsonStr(line, &value))
 		lines = append(lines, value)
 	}
-	return lines
+	return lines, recorder.Code
 }
 
 func exportedRequestIds(lines []map[string]any) []any {
@@ -56,7 +70,7 @@ func seedExportLogs(t *testing.T, mainDB *gorm.DB, logDB *gorm.DB, now int64) {
 	t.Helper()
 	require.NoError(t, mainDB.Create(&model.Channel{Id: 9, Name: "primary"}).Error)
 	logs := []model.Log{
-		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, RequestId: "a-1", Other: `{"admin_info":{"use_channel":["9"]}}`},
+		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, PromptTokens: 10, CompletionTokens: 2, RequestId: "a-1", Other: `{"cache_tokens":100,"admin_info":{"use_channel":["9"],"usage_billing_path":"billing-usage-anthropic","relay_attempts":[{"upstream_status":504,"missing_id":"no_request_id_in_observed_headers_or_body"}]}}`},
 		{UserId: 2, Username: "bob", CreatedAt: now - 1800, Type: model.LogTypeConsume, ModelName: "gpt-b", ChannelId: 9, Quota: 20, RequestId: "b-1"},
 		{UserId: 1, Username: "alice", CreatedAt: now - 60, Type: model.LogTypeError, ModelName: "gpt-a", RequestId: "a-2"},
 		{UserId: 1, Username: "alice", CreatedAt: now - 400*24*3600, Type: model.LogTypeConsume, ModelName: "gpt-a", RequestId: "a-old"},
@@ -112,7 +126,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
 				require.NoError(t, model.InitLogDB())
 			} else {
-				require.NoError(t, db.AutoMigrate(&model.Log{}))
+				require.NoError(t, db.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 			}
 			versionSQL := "SELECT version()"
 			if tc.kind == "sqlite" {
@@ -139,6 +153,9 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, float64(1), own[0]["id"], "user exports carry list positions, not row ids")
 			assert.Empty(t, own[1]["channel_name"])
 			assert.NotContains(t, own[1]["other"], "admin_info")
+			assert.EqualValues(t, 10, own[1]["prompt_tokens"])
+			assert.EqualValues(t, 2, own[1]["completion_tokens"])
+			assert.EqualValues(t, 10, own[1]["quota"])
 
 			all := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, query+"&model_name=gpt-%25")
 			require.Len(t, all, 4)
@@ -146,6 +163,105 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
+			assert.Contains(t, all[2]["other"], "relay_attempts")
+			dir := t.TempDir()
+			t.Setenv("RELAY_DIAGNOSTICS_DIR", dir)
+			require.NoError(t, os.WriteFile(dir+"/relay-a-1.json", []byte(`{"request_id":"a-1","response_prefix":"root-only-evidence"}`), 0600))
+			root := callLogHandler(t, ExportAllLogs, 3, common.RoleRootUser, query+"&include_diagnostics=true")
+			require.Len(t, root, 4)
+			assert.Equal(t, "root-only-evidence", root[2]["diagnostics"].(map[string]any)["response_prefix"])
+			// Only explicit negative capture metadata can bypass shared storage.
+			// Legacy and enabled rows must still export their retained evidence.
+			for _, marker := range []string{"disabled", "legacy", "errors_only"} {
+				other := "{}"
+				if marker != "legacy" {
+					other = `{"admin_info":{"relay_diagnostic_capture":"` + marker + `"}}`
+				}
+				id := "capture-gate-" + marker
+				require.NoError(t, model.LOG_DB.Create(&model.Log{UserId: 1, CreatedAt: now, Type: model.LogTypeError, ModelName: "capture-gate", RequestId: id, Other: other}).Error)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "relay-"+id+".json"), []byte(`{"retained":"`+marker+`"}`), 0600))
+			}
+			var beforeAudits, afterAudits int64
+			require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ?", "relay_evidence.export").Count(&beforeAudits).Error)
+			gated := callLogHandler(t, ExportAllLogs, 3, common.RoleRootUser, query+"&model_name=capture-gate&include_diagnostics=true")
+			require.Len(t, gated, 4)
+			for _, row := range gated[:3] {
+				diagnostic := row["diagnostics"].(map[string]any)
+				if row["request_id"] == "capture-gate-disabled" {
+					assert.Equal(t, "not_captured_pending_expired_or_evicted", diagnostic["reason"])
+					assert.NotContains(t, diagnostic, "retained")
+				} else {
+					assert.NotEmpty(t, diagnostic["retained"], "unmarked and enabled evidence still comes from disk")
+				}
+			}
+			require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ?", "relay_evidence.export").Count(&afterAudits).Error)
+			assert.Equal(t, beforeAudits+1, afterAudits, "negative metadata never bypasses root export auditing")
+			admin := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, query+"&include_diagnostics=true")
+			for _, row := range admin {
+				assert.NotContains(t, row, "diagnostics")
+			}
+
+			t.Run("upstream usage anomalies are matched and exported in the administrator view", func(t *testing.T) {
+				const issue = `{"admin_info":{"upstream_usage_issue":{"protocol":"openai","code":"required_fields_missing","fields":["prompt_tokens"]}}}`
+				entries := []model.Log{
+					{UserId: 1, CreatedAt: now - 10, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, RequestId: "usage-consume", UpstreamRequestId: "provider-request-1", Other: issue},
+					{UserId: 2, CreatedAt: now - 3700, Type: model.LogTypeError, ModelName: "gpt-b", RequestId: "usage-error", UpstreamRequestId: "provider-request-2", Other: issue},
+					{UserId: 1, CreatedAt: now - 5, Type: model.LogTypeError, RequestId: "usage-wrong-scope", Other: `{"root_info":{"admin_info":{"upstream_usage_issue":{"protocol":"openai","code":"required_fields_missing"}}}}`},
+					{UserId: 1, CreatedAt: now - 4, Type: model.LogTypeError, RequestId: "usage-bad-shape", Other: `{"admin_info":{"upstream_usage_issue":"message"}}`},
+					{UserId: 1, CreatedAt: now - 3, Type: model.LogTypeError, RequestId: "usage-invalid-json", Other: `{"admin_info":{"upstream_usage_issue":{"protocol":"openai","code":"required_fields_missing"}}`},
+					{UserId: 1, CreatedAt: now - 401*24*3600, Type: model.LogTypeError, RequestId: "usage-outside-range", Other: issue},
+				}
+				require.NoError(t, model.LOG_DB.Create(&entries).Error)
+				anomalies := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d&upstream_usage_issue_only=true", now-2*3600, now)
+				listed := callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, anomalies+"&p=2&page_size=1")[0]
+				require.Equal(t, true, listed["success"])
+				page := listed["data"].(map[string]any)
+				assert.EqualValues(t, 2, page["total"])
+				items := page["items"].([]any)
+				require.Len(t, items, 1)
+				assert.Equal(t, "usage-error", items[0].(map[string]any)["request_id"])
+
+				logSQL, err := model.LOG_DB.DB()
+				require.NoError(t, err)
+				previousMaxOpen := logSQL.Stats().MaxOpenConnections
+				logSQL.SetMaxOpenConns(1)
+				t.Cleanup(func() { logSQL.SetMaxOpenConns(previousMaxOpen) })
+				exported := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, anomalies)
+				require.Len(t, exported, 3)
+				assert.Equal(t, []any{"usage-consume", "usage-error"}, exportedRequestIds(exported))
+				assert.Equal(t, "provider-request-1", exported[0]["upstream_request_id"])
+				assert.Contains(t, exported[0]["other"], "upstream_usage_issue")
+				assert.EqualValues(t, 9, exported[0]["channel"])
+				assert.EqualValues(t, 2, exported[2]["data"].(map[string]any)["count"])
+
+				filtered := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, anomalies+"&upstream_request_id=provider-request-2")
+				require.Len(t, filtered, 2)
+				assert.Equal(t, []any{"usage-error"}, exportedRequestIds(filtered))
+
+				const anomalyOption = "upstream_usage_issue_only=true"
+				defaultRange := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, anomalyOption)
+				require.Len(t, defaultRange, 2)
+				assert.Equal(t, []any{"usage-consume"}, exportedRequestIds(defaultRange))
+				for _, handler := range []gin.HandlerFunc{GetAllLogs, ExportAllLogs} {
+					oversized, status := callLogHandlerWithStatus(t, handler, 3, common.RoleAdminUser, query+"&"+anomalyOption)
+					require.Equal(t, http.StatusBadRequest, status)
+					assert.Equal(t, map[string]any{"days": float64(1)}, oversized[0]["message_params"])
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				_, _, err = model.GetAllLogs(ctx, model.LogFilter{UpstreamUsageIssueOnly: true, StartTimestamp: now - 3600, EndTimestamp: now}, 0, 20)
+				require.ErrorIs(t, err, context.Canceled)
+
+				for _, handler := range []gin.HandlerFunc{GetUserLogs, ExportUserLogs, GetAllLogs, ExportAllLogs} {
+					response, status := callLogHandlerWithStatus(t, handler, 1, common.RoleCommonUser, anomalies)
+					assert.Equal(t, http.StatusBadRequest, status)
+					require.Len(t, response, 1)
+					assert.Equal(t, false, response[0]["success"])
+				}
+				_, status := callLogHandlerWithStatus(t, ExportAllLogs, 3, common.RoleAdminUser, anomalies+"&summary_by=model")
+				assert.Equal(t, http.StatusBadRequest, status)
+			})
+
 		})
 	}
 }
@@ -164,6 +280,16 @@ func TestLogExportRules(t *testing.T) {
 	tooLong := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-366*24*3600, now)
 
 	t.Run("time range", func(t *testing.T) {
+		for _, invalid := range []string{
+			"start_timestamp=-9223372036854775808",
+			"end_timestamp=-1",
+			fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now, now-1),
+		} {
+			result := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, invalid)
+			require.Len(t, result, 1)
+			assert.Equal(t, false, result[0]["success"])
+			assert.Equal(t, "End time must be after start time", result[0]["message_key"])
+		}
 		rejected := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, tooLong)
 		require.Len(t, rejected, 1)
 		assert.Equal(t, false, rejected[0]["success"])
@@ -243,4 +369,214 @@ func TestAcquireLogExportLock(t *testing.T) {
 			releaseAgain()
 		})
 	}
+}
+
+func TestRelayDiagnosticEvidenceRequiresRoot(t *testing.T) {
+	t.Setenv("RELAY_DIAGNOSTICS_DIR", t.TempDir())
+	for _, role := range []int{0, common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+		t.Run(fmt.Sprint(role), func(t *testing.T) {
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/log/diagnostics/not-captured", nil)
+			c.Params = gin.Params{{Key: "request_id", Value: "not-captured"}}
+			c.Set("role", role)
+			GetRelayDiagnosticEvidence(c)
+			assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+			if role < common.RoleRootUser {
+				assert.Equal(t, http.StatusForbidden, response.Code)
+				assert.Empty(t, response.Body.String())
+			} else {
+				assert.Equal(t, http.StatusNotFound, response.Code)
+				assert.Contains(t, response.Body.String(), "not_captured_pending_expired_or_evicted")
+			}
+		})
+	}
+}
+
+func TestRelayDiagnosticEvidenceAuthenticatedRoute(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	t.Setenv("RELAY_DIAGNOSTICS_DIR", t.TempDir())
+	require.NoError(t, os.WriteFile(os.Getenv("RELAY_DIAGNOSTICS_DIR")+"/relay-auth-test.json", []byte(`{"response_prefix":"root-only"}`), 0600))
+	router := gin.New()
+	router.GET("/api/log/diagnostics/:request_id", middleware.RootAuth(), GetRelayDiagnosticEvidence)
+	var rootToken string
+	for _, tc := range []struct {
+		name         string
+		role, status int
+		revoke       bool
+	}{
+		{"anonymous", 0, 401, false}, {"user", common.RoleCommonUser, 403, false}, {"admin", common.RoleAdminUser, 403, false}, {"root", common.RoleRootUser, 200, false}, {"revoked", common.RoleRootUser, 401, true}, {"root-pat", common.RoleRootUser, 403, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/log/diagnostics/auth-test", nil)
+			if tc.role != 0 {
+				user := model.User{Username: "diag-" + tc.name, AffCode: "diag-" + tc.name, Password: "unused-hash", Role: tc.role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+				require.NoError(t, db.Create(&user).Error)
+				bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "diagnostics-test")
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+				if tc.name == "root" {
+					rootToken = bundle.AccessToken
+				}
+				if tc.name == "root-pat" {
+					raw := model.AccessTokenPrefix + strings.Repeat("a", 43)
+					token := &model.UserAccessToken{Name: "diagnostic test", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+					require.NoError(t, token.SetScopes([]string{"log:read"}))
+					require.NoError(t, model.CreateUserAccessToken(user.Id, token, service.AccessTokenMaxPerUser))
+					req.Header.Set("Authorization", "Bearer "+raw)
+				}
+				if tc.revoke {
+					_, err = model.RevokeUserSession(user.Id, bundle.Session.SID, "test")
+					require.NoError(t, err)
+				}
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			assert.Equal(t, tc.status, response.Code)
+			if tc.status == 200 {
+				assert.Contains(t, response.Body.String(), "root-only")
+				var audit model.AuditLog
+				require.NoError(t, db.Where("action = ? AND success = ?", "relay_evidence.read", true).First(&audit).Error)
+				assert.Equal(t, common.RoleRootUser, audit.ActorRole)
+				encoded, err := common.Marshal(audit)
+				require.NoError(t, err)
+				assert.NotContains(t, string(encoded), "root-only")
+			} else {
+				assert.NotContains(t, response.Body.String(), "root-only")
+			}
+		})
+	}
+	t.Run("audit unavailable fails closed", func(t *testing.T) {
+		require.NotEmpty(t, rootToken)
+		require.NoError(t, db.Migrator().DropTable(&model.AuditLog{}))
+		req := httptest.NewRequest(http.MethodGet, "/api/log/diagnostics/auth-test", nil)
+		req.Header.Set("Authorization", "Bearer "+rootToken)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+		assert.NotContains(t, response.Body.String(), "root-only")
+	})
+
+}
+
+func TestRelayEvidenceReplicaHTTPProcess(t *testing.T) {
+	if role := os.Getenv("RELAY_EVIDENCE_HTTP_ROLE"); role != "" {
+		gin.SetMode(gin.TestMode)
+		database, err := gorm.Open(sqlite.Open(os.Getenv("RELAY_EVIDENCE_HTTP_DB")), &gorm.Config{})
+		require.NoError(t, err)
+		model.DB, model.LOG_DB = database, database
+		common.RedisEnabled, common.MemoryCacheEnabled = false, false
+		common.SessionSecret = "synthetic-replica-session-secret"
+		common.NodeName = "replica-" + role
+		service.InitRelayDiagnosticStore()
+		stopped := make(chan struct{})
+		router := gin.New()
+		router.GET("/api/log/diagnostics/:request_id", middleware.RootAuth(), GetRelayDiagnosticEvidence)
+		router.POST("/test/failure", func(c *gin.Context) {
+			c.Set(common.RequestIdKey, "shared-replica-request")
+			service.StartRelayDiagnostics(c)
+			defer service.FinishRelayDiagnostics(c)
+			_, readErr := io.ReadAll(c.Request.Body)
+			require.NoError(t, readErr)
+			service.RecordRelayDiagnosticFailure(c, "upstream_response", errors.New("synthetic replica upstream failure"))
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Upstream request failed"})
+		})
+		router.GET("/test/stop", func(c *gin.Context) { c.Status(http.StatusOK); close(stopped) })
+		server := httptest.NewServer(router)
+		fmt.Println("REPLICA_READY=" + server.URL)
+		<-stopped
+		server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, service.DrainRelayEvidence(ctx))
+		sqlDB, err := database.DB()
+		require.NoError(t, err)
+		require.NoError(t, sqlDB.Close())
+		return
+	}
+
+	directory := t.TempDir()
+	shared := filepath.Join(directory, "evidence")
+	require.NoError(t, os.MkdirAll(shared, 0700))
+	databasePath := filepath.Join(directory, "shared.db")
+	database, err := gorm.Open(sqlite.Open(databasePath), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.UserSession{}, &model.UserAccessToken{}, &model.AuditLog{}))
+	oldDB, oldLogDB, oldSecret := model.DB, model.LOG_DB, common.SessionSecret
+	oldRedis, oldMemory := common.RedisEnabled, common.MemoryCacheEnabled
+	model.DB, model.LOG_DB = database, database
+	common.SessionSecret = "synthetic-replica-session-secret"
+	common.RedisEnabled, common.MemoryCacheEnabled = false, false
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SessionSecret = oldSecret
+		common.RedisEnabled, common.MemoryCacheEnabled = oldRedis, oldMemory
+		sqlDB, _ := database.DB()
+		_ = sqlDB.Close()
+	})
+	user := model.User{Username: "replica-root", AffCode: "replica-root", Password: "unused-hash", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+	require.NoError(t, database.Create(&user).Error)
+	session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "replica-test")
+	require.NoError(t, err)
+
+	writer, writerURL, writerOutput := startRelayEvidenceHTTPReplica(t, "writer", databasePath, shared)
+	reader, readerURL, readerOutput := startRelayEvidenceHTTPReplica(t, "reader", databasePath, shared)
+	response, err := http.Post(writerURL+"/test/failure", "application/json", strings.NewReader(`{"messages":[{"content":"synthetic replica input"}]}`))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadGateway, response.StatusCode)
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	stopRelayEvidenceHTTPReplica(t, writer, writerURL, writerOutput)
+	for stage := range 2 {
+		request, err := http.NewRequest(http.MethodGet, readerURL+"/api/log/diagnostics/shared-replica-request", nil)
+		require.NoError(t, err)
+		request.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		response, err = http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		data, err := io.ReadAll(response.Body)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, http.StatusOK, response.StatusCode, string(data))
+		assert.Contains(t, string(data), "replica-writer")
+		assert.Contains(t, string(data), "synthetic replica input")
+		assert.Contains(t, string(data), "synthetic replica upstream failure")
+		stopRelayEvidenceHTTPReplica(t, reader, readerURL, readerOutput)
+		if stage == 0 {
+			reader, readerURL, readerOutput = startRelayEvidenceHTTPReplica(t, "reader-restarted", databasePath, shared)
+		}
+	}
+	var audits int64
+	require.NoError(t, database.Model(&model.AuditLog{}).Where("action = ? AND success = ?", "relay_evidence.read", true).Count(&audits).Error)
+	assert.EqualValues(t, 2, audits)
+}
+
+// These fixtures use readiness messages and HTTP shutdown acknowledgements;
+// there are no sleeps or elapsed-time assumptions in the replica assertions.
+func startRelayEvidenceHTTPReplica(t *testing.T, role, databasePath, shared string) (*exec.Cmd, string, *bytes.Buffer) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRelayEvidenceReplicaHTTPProcess$")
+	command.Env = append(os.Environ(), "RELAY_EVIDENCE_HTTP_ROLE="+role, "RELAY_EVIDENCE_HTTP_DB="+databasePath, "RELAY_DIAGNOSTICS_DIR="+shared, "RELAY_DIAGNOSTICS_CAPTURE=errors")
+	output := &bytes.Buffer{}
+	command.Stderr = output
+	stdout, err := command.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, command.Start())
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	require.NoError(t, err, output.String())
+	require.True(t, strings.HasPrefix(line, "REPLICA_READY="), line)
+	go func() { _, _ = io.Copy(io.Discard, stdout) }()
+	return command, strings.TrimSpace(strings.TrimPrefix(line, "REPLICA_READY=")), output
+}
+
+func stopRelayEvidenceHTTPReplica(t *testing.T, command *exec.Cmd, url string, output *bytes.Buffer) {
+	t.Helper()
+	response, err := http.Get(url + "/test/stop")
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.NoError(t, command.Wait(), output.String())
 }

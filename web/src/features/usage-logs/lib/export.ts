@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
+import type { AnomalyLogRecord } from '../types'
 import { logTokenName, parseLogOther, renderLogContent } from './format'
 import {
   getLogTypeConfig,
@@ -27,6 +28,13 @@ import {
 } from './utils'
 
 type Translate = (key: string, options?: Record<string, unknown>) => string
+
+function formatLogChannel(log: UsageLog): string {
+  if (!log.channel) return ''
+  return log.channel_name
+    ? `#${log.channel} ${log.channel_name}`
+    : `#${log.channel}`
+}
 
 /**
  * Column titles of the exported log file. User and channel columns are only
@@ -50,6 +58,7 @@ export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
     t('Duration'),
     t('IP'),
     t('Request ID'),
+    ...(isAdmin ? [t('Upstream Request ID')] : []),
     t('Details'),
   ]
 }
@@ -67,12 +76,6 @@ export function getLogCsvRow(
       (other?.cache_creation_tokens_1h ?? 0) ||
     other?.cache_creation_tokens ||
     0
-  let channel = ''
-  if (log.channel) {
-    channel = log.channel_name
-      ? `#${log.channel} ${log.channel_name}`
-      : `#${log.channel}`
-  }
   return [
     formatTimestampToDate(log.created_at),
     t(getLogTypeConfig(log.type).label),
@@ -80,7 +83,7 @@ export function getLogCsvRow(
     logTokenName(log, t),
     log.group ?? '',
     log.model_name ?? '',
-    ...(isAdmin ? [channel] : []),
+    ...(isAdmin ? [formatLogChannel(log)] : []),
     usage ? t(log.is_stream ? 'Yes' : 'No') : '',
     usage ? String(log.prompt_tokens ?? 0) : '',
     usage ? String(log.completion_tokens ?? 0) : '',
@@ -90,7 +93,58 @@ export function getLogCsvRow(
     isTimingLogType(log.type) ? `${log.use_time ?? 0}s` : '',
     log.ip ?? '',
     log.request_id ?? '',
+    ...(isAdmin ? [log.upstream_request_id ?? ''] : []),
     renderLogContent(other, t) ?? log.content ?? '',
+  ]
+}
+
+export function getAnomalyCsvHeader(t: Translate): string[] {
+  return [
+    t('Time (UTC)'),
+    t('Model'),
+    t('Channel'),
+    t('Request ID'),
+    t('Upstream Request ID'),
+    t('Upstream Request ID Source'),
+    t('Other Request IDs'),
+    t('Attempt'),
+    t('Type'),
+    t('Status Code'),
+    t('Upstream Status Code'),
+    t('Client Status Code'),
+    t('Gateway Error Code'),
+    t('End Reason'),
+    t('Protocol'),
+    t('Issue code'),
+    t('Affected fields'),
+  ]
+}
+
+export function getAnomalyCsvRow(log: AnomalyLogRecord): string[] | null {
+  if (!Number.isSafeInteger(log.id) || !log.request_id || !log.kind) {
+    return null
+  }
+  const timestamp = new Date(log.created_at * 1000)
+  return [
+    Number.isFinite(timestamp.getTime()) ? timestamp.toISOString() : '',
+    log.model_name ?? '',
+    log.channel_id ? `#${log.channel_id}` : '',
+    log.request_id ?? '',
+    log.upstream_request_id ?? '',
+    log.upstream_request_id_source ?? '',
+    log.upstream_request_id_alternates
+      ?.map((entry) => `${entry.source}=${entry.id}`)
+      .join(', ') ?? '',
+    log.attempt ? String(log.attempt) : '',
+    log.kind ?? '',
+    log.status_code ? String(log.status_code) : '',
+    log.upstream_status_code ? String(log.upstream_status_code) : '',
+    log.client_status_code ? String(log.client_status_code) : '',
+    log.error_code ?? '',
+    log.stream_end_reason ?? '',
+    log.protocol ?? '',
+    log.issue_code ?? '',
+    log.affected_fields?.join(', ') ?? '',
   ]
 }
 

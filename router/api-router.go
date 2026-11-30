@@ -326,7 +326,11 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute.GET("/channel_affinity_usage_cache", middleware.AdminAuth(), controller.GetChannelAffinityUsageCacheStats)
 		logRoute.GET("/search", middleware.AdminAuth(), controller.SearchAllLogs)
 		logRoute.GET("/self", middleware.UserAuth(), controller.GetUserLogs)
+		logRoute.GET("/diagnostics/:request_id", middleware.DisableCache(), middleware.RootAuth(), middleware.SearchRateLimit(), controller.GetRelayDiagnosticEvidence)
 		logRoute.GET("/export", middleware.AdminAuth(), controller.ExportAllLogs)
+		logRoute.GET("/anomalies", middleware.AdminAuth(), controller.GetRelayAnomalies)
+		logRoute.GET("/anomalies/export", middleware.AdminAuth(), controller.ExportRelayAnomalies)
+		logRoute.GET("/anomalies/:id", middleware.DisableCache(), middleware.RootAuth(), controller.GetRelayAnomalyPayload)
 		logRoute.GET("/self/export", middleware.UserAuth(), controller.ExportUserLogs)
 		logRoute.GET("/self/search", middleware.UserAuth(), middleware.SearchRateLimit(), controller.SearchUserLogs)
 
@@ -334,6 +338,9 @@ func SetApiRouter(router *gin.Engine) {
 		systemTaskRoute.Use(middleware.RootAuth())
 		{
 			systemTaskRoute.POST("/log-cleanup", controller.CreateLogCleanupSystemTask)
+			systemTaskRoute.POST("/dashboard-token-backfill", controller.CreateDashboardTokenBackfillSystemTask)
+			systemTaskRoute.POST("/reconciliation-token-backfill", controller.CreateReconciliationTokenBackfillSystemTask)
+			systemTaskRoute.POST("/history-rebuild", controller.CreateHistoryRebuildSystemTask)
 			systemTaskRoute.GET("/list", controller.ListSystemTasks)
 			systemTaskRoute.DELETE("/history", controller.DeleteSystemTaskHistory)
 			systemTaskRoute.GET("/current", controller.GetCurrentSystemTask)

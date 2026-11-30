@@ -114,19 +114,23 @@ func TestBuildReconciliationWorkbook(t *testing.T) {
 	day, err := time.ParseInLocation(time.DateOnly, "2026-09-08", time.Local)
 	require.NoError(t, err)
 	require.NoError(t, db.Create(&model.Log{
-		UserId:    7,
-		Username:  "alice",
-		CreatedAt: day.Add(time.Hour).Unix(),
-		Type:      model.LogTypeConsume,
-		ModelName: "gpt-5",
-		Quota:     int(common.QuotaPerUnit * 2),
+		UserId:           7,
+		Username:         "alice",
+		CreatedAt:        day.Add(time.Hour).Unix(),
+		Type:             model.LogTypeConsume,
+		ModelName:        "gpt-5",
+		Quota:            int(common.QuotaPerUnit * 2),
+		PromptTokens:     10,
+		CompletionTokens: 30,
+		Other:            `{"usage_semantic":"anthropic","cache_tokens":90}`,
 	}).Error)
 
-	file, err := BuildReconciliationWorkbook(context.Background(), dto.ReconciliationFilter{
+	filter := dto.ReconciliationFilter{
 		StartTimestamp: day.Unix(),
 		EndTimestamp:   day.AddDate(0, 0, 1).Unix(),
 		Granularity:    "day",
-	})
+	}
+	file, err := BuildReconciliationWorkbook(context.Background(), filter)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, file.Close()) })
 
@@ -134,13 +138,31 @@ func TestBuildReconciliationWorkbook(t *testing.T) {
 	header, err := file.GetRows(reconciliationSheetName)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(header), 2)
-	require.Equal(t, []string{"用户", "时间", "模型", "费用"}, header[0])
+	require.Equal(t, []string{"用户", "时间", "模型", "费用", "请求数", "总 Token"}, header[0])
 	require.Equal(t, []string{"alice", "2026-09-08", "gpt-5"}, header[1][:3])
 	rawAmount, err := file.GetCellValue(reconciliationSheetName, "D2", excelize.Options{RawCellValue: true})
 	require.NoError(t, err)
 	amount, err := strconv.ParseFloat(rawAmount, 64)
 	require.NoError(t, err)
 	require.Equal(t, 2.0, amount)
+	require.Equal(t, "1", header[1][4])
+	rawTokens, err := file.GetCellValue(reconciliationSheetName, "F2", excelize.Options{RawCellValue: true})
+	require.NoError(t, err)
+	require.Empty(t, rawTokens, "unarchived tokens must be blank")
+
+	_, err = model.RebuildReconciliationDailySummary(t.Context(), day.Unix())
+	require.NoError(t, err)
+	_, err = model.RebuildReconciliationTokenDay(t.Context(), day.Unix(), nil)
+	require.NoError(t, err)
+	rebuilt, err := BuildReconciliationWorkbook(t.Context(), filter)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rebuilt.Close()) })
+	rebuiltTokens, err := rebuilt.GetCellValue(reconciliationSheetName, "F2", excelize.Options{RawCellValue: true})
+	require.NoError(t, err)
+	require.Equal(t, "130", rebuiltTokens)
+	rebuiltAmount, err := rebuilt.GetCellValue(reconciliationSheetName, "D2", excelize.Options{RawCellValue: true})
+	require.NoError(t, err)
+	require.Equal(t, rawAmount, rebuiltAmount, "enriching the archive must not change the fee")
 }
 
 func TestGetReconciliationBillsPageIncludesFullFilteredTotal(t *testing.T) {

@@ -80,7 +80,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			model.DB, model.LOG_DB = db, logDB
 			common.SetDatabaseTypes(dialect.name, dialect.name)
 			t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLogDB; common.SetDatabaseTypes(oldMainType, oldLogType) })
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.BillingSettlementReceipt{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 			versionQuery := "select version()"
 			if dialect.name == common.DatabaseTypeSQLite {
@@ -115,7 +115,18 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		want                                      int
 		unit                                      billingexpr.BillingUnit
 		requestedImages, actualImages             int
+		statisticsTotal                           int64
+		statisticsSemantic                        string
+		statisticsEstimated                       bool
+		openRouter                                bool
 	}{
+		{name: "anthropic canonical reporting through OpenAI client preserves charge", expression: `tier("base", p*0.8+c*2.8+cr*0.23)`, groupRatio: .88, want: 21849, unit: billingexpr.BillingUnitToken, statisticsTotal: 213929, usage: &dto.Usage{PromptTokens: 213787, CompletionTokens: 142, BillingUsage: dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 155, OutputTokens: 142, CacheReadInputTokens: 213632})}},
+		{name: "openai canonical reporting excludes overlapping cache from total", expression: `tier("base", p*0.8+c*2.8+cr*0.23)`, groupRatio: .88, want: 9703, unit: billingexpr.BillingUnitToken, statisticsTotal: 88277, usage: &dto.Usage{PromptTokens: 1, BillingUsage: dto.NewOpenAIChatBillingUsage(&dto.Usage{PromptTokens: 87992, CompletionTokens: 285, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 86208}})}},
+		{name: "explicit canonical input total remains authoritative for reporting", expression: `tier("base", p*2)`, want: 100, unit: billingexpr.BillingUnitToken, statisticsTotal: 160, usage: &dto.Usage{BillingUsage: dto.NewOpenAIChatBillingUsage(&dto.Usage{PromptTokens: 100, InputTokens: 150, CompletionTokens: 10})}},
+		{name: "OpenRouter Claude included cache is counted once", openRouter: true, expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest, statisticsTotal: 2987, statisticsSemantic: "anthropic", usage: &dto.Usage{PromptTokens: 2604, CompletionTokens: 383, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 2432}}},
+		{name: "legacy Claude-derived OpenAI records separate cache semantic", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest, statisticsTotal: 4287, statisticsSemantic: "anthropic", usage: &dto.Usage{PromptTokens: 62, CompletionTokens: 95, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 3544}, ClaudeCacheCreation5mTokens: 586}},
+		{name: "canonical Claude explicit zero input stays observed", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest, statisticsTotal: 1, statisticsSemantic: "anthropic", usage: &dto.Usage{BillingUsage: dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 0, OutputTokens: 1, CacheReadInputTokens: 0})}},
+		{name: "canonical estimated Gemini input is marked estimated", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest, statisticsTotal: 102, statisticsSemantic: "gemini", statisticsEstimated: true, usage: &dto.Usage{BillingUsage: dto.NewEstimatedGeminiChatBillingUsage(&dto.Usage{PromptTokens: 100, CompletionTokens: 2, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 90}})}},
 		{name: "missing usage charges once", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "zero usage charges once", expression: flat, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "stream charges once", expression: flat, stream: true, usage: &dto.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}, want: 5000, unit: billingexpr.BillingUnitRequest},
@@ -123,7 +134,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "audio missing usage charges once", expression: flat, audio: true, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "token reservation refunds to fixed price", expression: mixed, estimate: 50000, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "fixed reservation settles token fallback", expression: mixed, estimate: 100, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, want: 50000, unit: billingexpr.BillingUnitToken},
-		{name: "missing usage uses estimated token fallback", expression: mixed, estimate: 50000, want: 50000, unit: billingexpr.BillingUnitToken},
+		{name: "missing usage uses estimated token fallback", expression: mixed, estimate: 50000, want: 50000, unit: billingexpr.BillingUnitToken, statisticsTotal: 50000, statisticsSemantic: "openai", statisticsEstimated: true},
 		{name: "evaluation error retains fixed reservation metadata", expression: `p == 50 ? tier("error", param("missing") * p + img_cr * 2) : tier("request", fixed(0.01))`, estimate: 100, usage: &dto.Usage{PromptTokens: 50, TotalTokens: 50}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "explicit zero remains free", expression: `tier("free", fixed(0))`, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, unit: billingexpr.BillingUnitRequest},
 		{name: "multipliers and separate tool surcharge", expression: flat + ` * (param("fast") == true ? 2 : 1)`, groupRatio: 1.5, tool: true, want: 18000, unit: billingexpr.BillingUnitRequest},
@@ -176,6 +187,10 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			snapshot := &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.expression, ExprHash: billingexpr.ExprHashString(tc.expression), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: group, EstimatedTier: trace.MatchedTier, EstimatedBillingUnit: trace.BillingUnit, EstimatedFixedPrice: trace.FixedPrice, EstimatedQuotaAfterGroup: reservation}
 			snapshot.EstimatedImageCount = trace.ImageCount
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
+			if tc.openRouter {
+				info.ChannelType = constant.ChannelTypeOpenRouter
+				info.FinalRequestRelayFormat = types.RelayFormatClaude
+			}
 			info.SetEstimatePromptTokens(tc.estimate)
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
@@ -240,10 +255,21 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					var log model.Log
 					require.NoError(t, logDB.Where("user_id = ?", user.Id).Take(&log).Error)
 					assert.Equal(t, tc.want, log.Quota)
+					if tc.statisticsTotal > 0 {
+						statistics := log.TokenUsageStatistics()
+						assert.Equal(t, tc.statisticsTotal, statistics.Total)
+						assert.Equal(t, 1, statistics.Version)
+						assert.Equal(t, tc.statisticsEstimated, statistics.Estimated)
+					}
+
 					assert.Equal(t, tc.stream, log.IsStream)
 					assert.NotContains(t, log.Content, "nothing was charged")
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+					if tc.statisticsSemantic != "" {
+						assert.Equal(t, tc.statisticsSemantic, other["usage_semantic"])
+						assert.Contains(t, other, "input_tokens_total", "new reporting records the observed zero as well as positive totals")
+					}
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
 					if tc.requestedImages > 0 {
 						count := tc.actualImages

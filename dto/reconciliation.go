@@ -11,12 +11,14 @@ type ReconciliationFilter struct {
 }
 
 type ReconciliationBill struct {
-	UserID    int     `json:"user_id"`
-	Username  string  `json:"username"`
-	Period    string  `json:"period"`
-	ModelName string  `json:"model_name"`
-	Quota     int64   `json:"quota"`
-	AmountUSD float64 `json:"amount_usd"`
+	UserID     int     `json:"user_id"`
+	Username   string  `json:"username"`
+	Period     string  `json:"period"`
+	ModelName  string  `json:"model_name"`
+	Quota      int64   `json:"quota"`
+	AmountUSD  float64 `json:"amount_usd"`
+	LogCount   int64   `json:"log_count"`
+	TokenTotal *int64  `json:"token_total"`
 }
 
 type ReconciliationBillsPage struct {

@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func stopReasonClaude2OpenAI(reason string) string {
@@ -87,13 +88,45 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 }
 
 func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
+	return handleStreamResponseData(c, info, claudeInfo, data, nil)
+}
+
+func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string, usageObservation *service.UpstreamUsageObservation) *types.NewAPIError {
+	service.CaptureUpstreamRequestIDFromStream(c, data)
+	// Normal token deltas need only the typed decode below. Error envelopes
+	// take the generic pre-decode path because their message may be a string.
+	if strings.Contains(data, `"error"`) || (strings.Contains(data, `"request_id"`) && strings.Contains(data, `"code"`)) {
+		if upstreamErr := service.RelayUpstreamEnvelopeError([]byte(data)); upstreamErr != nil {
+			if usageObservation != nil {
+				usageObservation.ObserveStreamError()
+			}
+			service.CaptureRelayAnomalyFrame(c, data)
+			return upstreamErr
+		}
+	}
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
+	event := claudeResponse.Type
 	if err != nil {
+		event = gjson.Get(data, "type").Str
+	}
+	if usageObservation != nil {
+		switch event {
+		case "message_start":
+			usageObservation.Observe(gjson.Get(data, "message.usage"))
+		case "message_delta":
+			usageObservation.ObserveClaudeMessageDelta(gjson.Get(data, "usage"))
+		case "error":
+			usageObservation.ObserveStreamError()
+		}
+	}
+	if err != nil {
+		service.CaptureRelayAnomalyFrame(c, data)
 		common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
+		service.CaptureRelayAnomalyFrame(c, data)
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
@@ -272,7 +305,7 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
 	}
 }
 
-func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+func finalizeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
 	// Claude input_tokens excludes cache reads and writes, so a fully cached
 	// prompt reports zero input; the prompt is uncounted only when the total
 	// with cache is zero as well. Zero output is uncounted only when content
@@ -301,6 +334,10 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 		claudeInfo.Usage.UsageSemantic = "anthropic"
 	}
 	relayconvert.FinalizeClaudeStreamBillingUsage(claudeInfo)
+}
+
+func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	finalizeClaudeStreamUsage(c, info, claudeInfo)
 
 	if info.RelayFormat == types.RelayFormatClaude {
 		//
@@ -331,7 +368,30 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	}
 }
 
+func validateClaudeStreamResponse(c *gin.Context, resp *http.Response) *types.NewAPIError {
+	if resp != nil && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
+		defer service.CloseResponseBodyGracefully(resp)
+		const maxErrorBodyBytes = 64 << 10
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes+1))
+		service.CaptureUpstreamRequestIDFromBody(c, body)
+		if len(body) > maxErrorBodyBytes {
+			return types.NewError(fmt.Errorf("upstream non-stream response exceeded the error body limit"), types.ErrorCodeBadResponseBody, types.ErrOptionWithStatusCode(http.StatusBadGateway))
+		}
+		if readErr != nil {
+			return types.NewError(readErr, types.ErrorCodeReadResponseBodyFailed, types.ErrOptionWithStatusCode(http.StatusBadGateway))
+		}
+		if upstreamErr := service.RelayUpstreamEnvelopeError(body); upstreamErr != nil {
+			return upstreamErr
+		}
+		return types.NewError(fmt.Errorf("upstream returned JSON instead of an event stream"), types.ErrorCodeBadResponseBody, types.ErrOptionWithStatusCode(http.StatusBadGateway))
+	}
+	return nil
+}
+
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
+	if err := validateClaudeStreamResponse(c, resp); err != nil {
+		return nil, err
+	}
 	claudeInfo := &ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
 		Created:      common.GetTimestamp(),
@@ -340,15 +400,29 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		Usage:        &dto.Usage{},
 	}
 	var err *types.NewAPIError
+	usageObservation := service.NewClaudeMessagesUsageObservation()
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		err = HandleStreamResponseData(c, info, claudeInfo, data)
+		err = handleStreamResponseData(c, info, claudeInfo, data, &usageObservation)
 		if err != nil {
 			sr.Stop(err)
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	outcome := info.StreamStatus.OutcomeSnapshot()
+	complete := err == nil && outcome.Response == relaycommon.ResponseOutcomeCompleted &&
+		!outcome.HasErrors && (outcome.EndReason == relaycommon.StreamEndReasonDone || outcome.EndReason == relaycommon.StreamEndReasonEOF)
+	usageObservation.RecordClaudeStream(info, complete)
 	if err != nil {
+		if claudeInfo.ResponseText.Len() > 0 || claudeInfo.ToolUseCount > 0 {
+			// Preserve the existing interrupted-output usage policy, but never emit
+			// a successful terminal event after a confirmed upstream failure.
+			finalizeClaudeStreamUsage(c, info, claudeInfo)
+			return claudeInfo.Usage, err
+		}
 		return nil, err
+	}
+	if info.StreamStatus.OutcomeSnapshot().Response != relaycommon.ResponseOutcomeCompleted && claudeInfo.ResponseText.Len() == 0 && claudeInfo.ToolUseCount == 0 {
+		return nil, types.NewError(fmt.Errorf("upstream stream ended without output or a terminal event"), types.ErrorCodeEmptyResponse, types.ErrOptionWithStatusCode(http.StatusBadGateway))
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)
@@ -356,14 +430,22 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 }
 
 func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, httpResp *http.Response, data []byte) *types.NewAPIError {
+	service.CaptureUpstreamRequestIDFromBody(c, data)
+	if upstreamErr := service.RelayUpstreamEnvelopeError(data); upstreamErr != nil {
+		return upstreamErr
+	}
+	usageObservation := service.NewClaudeMessagesUsageObservation()
+	usageObservation.Observe(gjson.GetBytes(data, "usage"))
 	var claudeResponse dto.ClaudeResponse
 	err := common.Unmarshal(data, &claudeResponse)
 	if err != nil {
+		usageObservation.Record(info, false, false)
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	usageObservation.Record(info, true, claudeResponse.Type == "message")
 	info.ObserveResponseModel(claudeResponse.Model)
 	maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
 	if claudeInfo.Usage == nil {
@@ -450,9 +532,10 @@ func ClaudeHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayI
 	}
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
+		service.CaptureUpstreamRequestIDFromBody(c, responseBody)
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
-	logger.LogDebug(c, "responseBody: %s", responseBody)
+	logger.LogDebug(c, "upstream response body bytes: %d", len(responseBody))
 	handleErr := HandleClaudeResponseData(c, info, claudeInfo, resp, responseBody)
 	if handleErr != nil {
 		return nil, handleErr

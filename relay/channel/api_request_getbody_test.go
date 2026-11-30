@@ -250,6 +250,35 @@ func TestDoTaskApiRequest_KeepsReplayableGetBody(t *testing.T) {
 	}
 }
 
+func TestRelayCapturesProviderRequestIDBeforeParsingResponse(t *testing.T) {
+	service.InitHttpClient()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/first" {
+			w.Header().Set("X-Request-Id", "provider-attempt-1")
+			w.Header().Set(common.RequestIdKey, "gateway-attempt-1")
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "unexpected upstream response")
+	}))
+	t.Cleanup(upstream.Close)
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	for _, attempt := range []struct{ path, requestID string }{
+		{path: "/first", requestID: "provider-attempt-1"},
+		{path: "/retry"},
+	} {
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"test-model"}`))
+		req, err := http.NewRequestWithContext(ctx.Request.Context(), http.MethodPost, upstream.URL+attempt.path, strings.NewReader(`{"model":"test-model"}`))
+		require.NoError(t, err)
+		resp, err := doRequest(ctx, req, info)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+		assert.Equal(t, attempt.requestID, ctx.GetString(common.UpstreamRequestIdKey))
+		require.NoError(t, resp.Body.Close())
+	}
+}
+
 type h2ServerResult struct {
 	err           error
 	streamCount   int

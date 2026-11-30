@@ -16,12 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { SystemTaskResponse } from '@/features/system-settings/types'
 import { api } from '@/lib/api'
 import {
   createServerError,
   requireServerSuccess,
 } from '@/lib/server-error-message'
 
+import type { ReconciliationBackfillValues } from './lib/backfill'
 import type {
   ReconciliationBillsParams,
   ReconciliationBillsResponse,
@@ -103,4 +105,18 @@ export async function exportReconciliationBills(
     throw createServerError(payload, 'Failed to export reconciliation bills')
   }
   return response.data
+}
+
+export async function submitHistoryRebuild(
+  values: ReconciliationBackfillValues
+): Promise<SystemTaskResponse> {
+  const response = await api.post<SystemTaskResponse>(
+    '/api/system-task/history-rebuild',
+    {
+      start_date: values.startDate,
+      end_date: values.endDate,
+      source_complete: values.sourceComplete,
+    }
+  )
+  return requireServerSuccess(response.data)
 }

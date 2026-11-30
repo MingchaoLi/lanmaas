@@ -498,3 +498,17 @@ func TestClaudeResponsePassesInputTransformationsThrough(t *testing.T) {
 	require.Nil(t, HandleStreamResponseData(c, info, &ClaudeResponseInfo{Usage: &dto.Usage{}}, event))
 	assert.Contains(t, w.Body.String(), "data: "+event+"\n")
 }
+
+func TestClaudeErrorEnvelopePrecedesTypedMessageDecode(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{}}
+	state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+	body := `{"type":"error","message":"plain upstream message","request_id":"req-error","error":{"type":"overloaded_error","message":"upstream unavailable"}}`
+	apiErr := HandleStreamResponseData(c, info, state, body)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, "overloaded_error", string(apiErr.GetErrorCode()))
+	assert.NotContains(t, apiErr.Error(), "upstream unavailable", "upstream text belongs only in controlled evidence")
+	assert.NotContains(t, apiErr.Error(), "cannot unmarshal")
+	assert.Zero(t, state.Usage.TotalTokens)
+}

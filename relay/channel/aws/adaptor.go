@@ -165,7 +165,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		}
 		resp, err := channel.DoRequest(c, req, info)
 		if err != nil {
-			return nil, newAwsInvokeError(c.Request.Context(), err, "Mantle Messages")
+			return nil, newAwsInvokeError(c, err, "Mantle Messages")
 		}
 		return resp, nil
 	case "", dto.AwsApiTypeInvokeModel:

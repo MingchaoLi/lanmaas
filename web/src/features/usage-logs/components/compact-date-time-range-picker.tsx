@@ -37,6 +37,16 @@ interface CompactDateTimeRangePickerProps {
   className?: string
 }
 
+const DEFAULT_PRESETS = [
+  { value: 'today', label: 'Today' },
+  { value: '7d', label: '7 Days' },
+  { value: 'week', label: 'This week' },
+  { value: '30d', label: '30 Days' },
+  { value: 'month', label: 'Current month' },
+] as const
+
+type Preset = (typeof DEFAULT_PRESETS)[number]['value']
+
 function toInputValue(date?: Date): string {
   return date ? dayjs(date).format('YYYY-MM-DDTHH:mm:ss') : ''
 }
@@ -89,7 +99,7 @@ export function CompactDateTimeRangePicker({
     setOpen(false)
   }
 
-  const applyPreset = (kind: 'today' | '7d' | 'week' | '30d' | 'month') => {
+  const applyPreset = (kind: Preset) => {
     const now = dayjs()
     const presets = {
       today: {
@@ -180,51 +190,18 @@ export function CompactDateTimeRangePicker({
           </div>
 
           <div className='flex flex-wrap gap-1.5'>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('today')}
-            >
-              {t('Today')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('7d')}
-            >
-              {t('7 Days')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('week')}
-            >
-              {t('This week')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('30d')}
-            >
-              {t('30 Days')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('month')}
-            >
-              {t('Current month')}
-            </Button>
+            {DEFAULT_PRESETS.map((preset) => (
+              <Button
+                key={preset.value}
+                type='button'
+                variant='secondary'
+                size='sm'
+                className='h-7 flex-1 px-2 text-xs'
+                onClick={() => applyPreset(preset.value)}
+              >
+                {t(preset.label)}
+              </Button>
+            ))}
           </div>
 
           <div className='flex justify-end'>

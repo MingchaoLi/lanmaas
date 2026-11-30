@@ -5,21 +5,24 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type FlowQuotaData struct {
-	UserID      int    `json:"user_id,omitempty" gorm:"column:user_id"`
-	Username    string `json:"username,omitempty" gorm:"column:username"`
-	NodeName    string `json:"node_name,omitempty" gorm:"column:node_name"`
-	TokenID     int    `json:"token_id,omitempty" gorm:"column:token_id"`
-	TokenName   string `json:"token_name,omitempty" gorm:"-"`
-	UseGroup    string `json:"use_group" gorm:"column:use_group"`
-	ChannelID   int    `json:"channel_id,omitempty" gorm:"column:channel_id"`
-	ChannelName string `json:"channel_name,omitempty" gorm:"-"`
-	ModelName   string `json:"model_name" gorm:"column:model_name"`
-	TokenUsed   int    `json:"token_used" gorm:"column:token_used"`
-	Count       int    `json:"count" gorm:"column:count"`
-	Quota       int    `json:"quota" gorm:"column:quota"`
+	TokenUsageVersion int    `json:"token_usage_version"`
+	LegacyCount       int    `json:"legacy_count"`
+	UserID            int    `json:"user_id,omitempty" gorm:"column:user_id"`
+	Username          string `json:"username,omitempty" gorm:"column:username"`
+	NodeName          string `json:"node_name,omitempty" gorm:"column:node_name"`
+	TokenID           int    `json:"token_id,omitempty" gorm:"column:token_id"`
+	TokenName         string `json:"token_name,omitempty" gorm:"-"`
+	UseGroup          string `json:"use_group" gorm:"column:use_group"`
+	ChannelID         int    `json:"channel_id,omitempty" gorm:"column:channel_id"`
+	ChannelName       string `json:"channel_name,omitempty" gorm:"-"`
+	ModelName         string `json:"model_name" gorm:"column:model_name"`
+	TokenUsed         int    `json:"token_used" gorm:"column:token_used"`
+	Count             int    `json:"count" gorm:"column:count"`
+	Quota             int    `json:"quota" gorm:"column:quota"`
 }
 
 func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int) ([]*FlowQuotaData, error) {
@@ -33,18 +36,15 @@ func GetFlowQuotaData(startTime int64, endTime int64, username string, userID in
 	}
 }
 
-func flowQuotaBaseQuery(startTime int64, endTime int64) *gorm.DB {
-	query := DB.Table("quota_data").
-		Where("use_group <> ''").
-		Where("created_at >= ? and created_at <= ?", startTime, endTime)
-	return query
+func flowQuotaBaseQuery(startTime, endTime int64, filters ...clause.Expression) (*gorm.DB, string) {
+	return quotaDataReport(startTime, endTime, append(filters, clause.Expr{SQL: "quota_data.use_group <> ''"})...)
 }
 
 func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
-	err := flowQuotaBaseQuery(startTime, endTime).
-		Select("token_id, use_group, model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used").
-		Where("user_id = ?", userID).
+	query, usageSums := flowQuotaBaseQuery(startTime, endTime, clause.Eq{Column: clause.Column{Table: "quota_data", Name: "user_id"}, Value: userID})
+	err := query.
+		Select("token_id, use_group, model_name, sum(count) as count, sum(quota) as quota, " + usageSums).
 		Group("token_id, use_group, model_name").
 		Order("quota DESC").
 		Find(&rows).Error
@@ -56,12 +56,13 @@ func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQu
 
 func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
-	query := flowQuotaBaseQuery(startTime, endTime).
-		Select("user_id, username, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used")
+	var filters []clause.Expression
 	if username != "" {
-		query = query.Where("username = ?", username)
+		filters = append(filters, clause.Eq{Column: clause.Column{Table: "quota_data", Name: "username"}, Value: username})
 	}
+	query, usageSums := flowQuotaBaseQuery(startTime, endTime, filters...)
 	err := query.
+		Select("user_id, username, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, " + usageSums).
 		Group("user_id, username, use_group, model_name, channel_id").
 		Order("quota DESC").
 		Find(&rows).Error
@@ -73,12 +74,13 @@ func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*
 
 func getRootFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
-	query := flowQuotaBaseQuery(startTime, endTime).
-		Select("user_id, username, node_name, token_id, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used")
+	var filters []clause.Expression
 	if username != "" {
-		query = query.Where("username = ?", username)
+		filters = append(filters, clause.Eq{Column: clause.Column{Table: "quota_data", Name: "username"}, Value: username})
 	}
+	query, usageSums := flowQuotaBaseQuery(startTime, endTime, filters...)
 	err := query.
+		Select("user_id, username, node_name, token_id, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, " + usageSums).
 		Group("user_id, username, node_name, token_id, use_group, model_name, channel_id").
 		Order("quota DESC").
 		Find(&rows).Error

@@ -134,8 +134,10 @@ func runReconciliationDatabaseQA(t *testing.T, dsn, logDSN string) {
 	yesterday := today.AddDate(0, 0, -1)
 
 	logs := []model.Log{
-		{UserId: 101, Username: "alice", CreatedAt: dayMinus3.Add(time.Second).Unix(), Type: model.LogTypeConsume, ModelName: "model-a", Quota: 100},
-		{UserId: 101, Username: "alice", CreatedAt: dayMinus3.Add(23*time.Hour + 59*time.Minute + 59*time.Second).Unix(), Type: model.LogTypeConsume, ModelName: "model-a", Quota: 200},
+		{UserId: 101, Username: "alice", CreatedAt: dayMinus3.Add(time.Second).Unix(), Type: model.LogTypeConsume, ModelName: "model-a", Quota: 100,
+			PromptTokens: 10, CompletionTokens: 30, Other: `{"usage_semantic":"anthropic","cache_tokens":90}`},
+		{UserId: 101, Username: "alice", CreatedAt: dayMinus3.Add(23*time.Hour + 59*time.Minute + 59*time.Second).Unix(), Type: model.LogTypeConsume, ModelName: "model-a", Quota: 200,
+			PromptTokens: 100, CompletionTokens: 30, Other: `{"usage_semantic":"openai","cache_tokens":90}`},
 		{UserId: 202, Username: "bob", CreatedAt: dayMinus2.Add(time.Hour).Unix(), Type: model.LogTypeConsume, ModelName: "model-b", Quota: 300},
 		{UserId: 101, Username: "alice", CreatedAt: yesterday.Add(time.Hour).Unix(), Type: model.LogTypeConsume, ModelName: "model-a", Quota: 400},
 		{UserId: 202, Username: "bob", CreatedAt: yesterday.Add(2 * time.Hour).Unix(), Type: model.LogTypeConsume, ModelName: "model-b", Quota: 500},
@@ -192,6 +194,54 @@ func runReconciliationDatabaseQA(t *testing.T, dsn, logDSN string) {
 		assertPageTotals(t, fullFilter, expectedQuota, 10)
 
 		require.False(t, runReconciliationArchiveOnce(), "backfill should become idle after reaching the earliest log")
+	})
+
+	t.Run("combined history rebuild updates both reports and preserves charges", func(t *testing.T) {
+		t.Setenv("HISTORY_RECALC_DEDICATED", "true")
+		t.Setenv("DASHBOARD_TOKEN_BACKFILL_START", "")
+		now := time.Now().In(dashboardTokenBackfillTimezone)
+		t.Setenv("DASHBOARD_TOKEN_BACKFILL_WINDOW", now.Add(-time.Hour).Format("15:04")+"-"+now.Add(time.Hour).Format("15:04"))
+		require.NoError(t, model.DB.Create(&model.QuotaData{
+			UserID: 101, Username: "alice", ModelName: "model-a", CreatedAt: dayMinus3.Unix(), Count: 1, Quota: 100, TokenUsed: 40,
+		}).Error)
+		filter := dto.ReconciliationFilter{StartTimestamp: dayMinus3.Unix(), EndTimestamp: dayMinus2.Unix(), Granularity: "day"}
+		before := assertPageTotals(t, filter, 300, 20)
+		require.Len(t, before.Items, 1)
+		require.Nil(t, before.Items[0].TokenTotal)
+		date := dayMinus3.Format(time.DateOnly)
+		request := ReconciliationTokenBackfillRequest{StartDate: date, EndDate: date, SourceComplete: true}
+		task, created, err := StartHistoryRebuild(t.Context(), request)
+		require.NoError(t, err)
+		require.True(t, created)
+		duplicate, created, err := StartHistoryRebuild(t.Context(), request)
+		require.NoError(t, err)
+		require.False(t, created)
+		require.Equal(t, task.TaskID, duplicate.TaskID)
+
+		const runner = "dbqa-history-worker"
+		claimed, acquired, err := model.ClaimSystemTask(task.ID, task.Type, runner, systemTaskLockUntil())
+		require.NoError(t, err)
+		require.True(t, acquired)
+		historyRebuildHandler{dashboard: &dashboardTokenBackfillHandler{}}.Run(t.Context(), claimed, runner)
+		finished, err := model.GetSystemTaskByTaskID(task.TaskID)
+		require.NoError(t, err)
+		require.Equal(t, model.SystemTaskStatusSucceeded, finished.Status, "%s: %s", finished.Error, finished.Result)
+		require.Equal(t, runner, finished.LockedBy)
+		var progress historyRebuildProgress
+		require.NoError(t, common.UnmarshalJsonStr(finished.Result, &progress))
+		require.True(t, progress.Dashboard.Completed)
+		require.True(t, progress.Reconciliation.Completed)
+
+		rows, err := model.GetQuotaDataByUserId(101, filter.StartTimestamp, filter.EndTimestamp-1)
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		require.EqualValues(t, 260, rows[0].TokenUsed+rows[1].TokenUsed)
+		require.EqualValues(t, 300, rows[0].Quota+rows[1].Quota)
+		after := assertPageTotals(t, filter, 300, 20)
+		require.Len(t, after.Items, 1)
+		require.Equal(t, before.Items[0].LogCount, after.Items[0].LogCount)
+		require.NotNil(t, after.Items[0].TokenTotal)
+		require.EqualValues(t, 260, *after.Items[0].TokenTotal)
 	})
 
 	t.Run("day month filters pagination and empty totals", func(t *testing.T) {
@@ -306,6 +356,30 @@ func runReconciliationDatabaseQA(t *testing.T, dsn, logDSN string) {
 			Where("day_start = ?", yesterday.Unix()).Count(&rows).Error)
 		require.EqualValues(t, 2, rows)
 		assertPageTotals(t, fullFilter, expectedQuota, 100)
+	})
+
+	t.Run("token enrichment retains legacy fees and skips missing logs", func(t *testing.T) {
+		for range 2 {
+			result, rebuildErr := model.RebuildReconciliationTokenDay(t.Context(), dayMinus3.Unix(), nil)
+			require.NoError(t, rebuildErr)
+			require.Equal(t, model.ReconciliationTokenDayResult{RebuiltBuckets: 1}, result)
+		}
+		filter := dto.ReconciliationFilter{StartTimestamp: dayMinus3.Unix(), EndTimestamp: dayMinus2.Unix(), Granularity: "day"}
+		complete := assertPageTotals(t, filter, 300, 20)
+		require.Len(t, complete.Items, 1)
+		require.EqualValues(t, 2, complete.Items[0].LogCount)
+		require.NotNil(t, complete.Items[0].TokenTotal)
+		require.EqualValues(t, 260, *complete.Items[0].TokenTotal)
+
+		require.NoError(t, model.LOG_DB.Delete(&model.Log{}, logs[2].Id).Error)
+		result, rebuildErr := model.RebuildReconciliationTokenDay(t.Context(), dayMinus2.Unix(), nil)
+		require.NoError(t, rebuildErr)
+		require.Equal(t, "source_does_not_cover_existing_usage", result.SkippedReason)
+		filter.StartTimestamp, filter.EndTimestamp = dayMinus2.Unix(), yesterday.Unix()
+		incomplete := assertPageTotals(t, filter, 377, 20)
+		require.Len(t, incomplete.Items, 1)
+		require.EqualValues(t, 2, incomplete.Items[0].LogCount)
+		require.Nil(t, incomplete.Items[0].TokenTotal)
 	})
 }
 
