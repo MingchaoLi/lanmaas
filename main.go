@@ -60,13 +60,15 @@ func main() {
 		common.InitEnv()
 		common.IsMasterNode = false
 		logger.SetupLogger()
-		if err := model.InitHistoryWorkerDatabases(); err != nil {
-			common.FatalLog(common.LogText("failed to initialize history worker databases: %v", err))
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := model.InitHistoryWorkerDatabases(ctx); err != nil {
+			if ctx.Err() == nil {
+				common.FatalLog(common.LogText("failed to initialize history worker databases: %v", err))
+			}
 			return
 		}
 		defer model.CloseDB()
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
 		service.RunHistoryWorker(ctx)
 		return
 	}

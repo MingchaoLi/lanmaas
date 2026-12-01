@@ -1,6 +1,8 @@
 package model
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -19,6 +21,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 var commonGroupCol string
@@ -242,52 +245,123 @@ func InitDB() (err error) {
 	return err
 }
 
-// InitHistoryWorkerDatabases opens the same stores as the gateways without
-// running schema migration or account initialization on the worker.
-func InitHistoryWorkerDatabases() error {
-	if os.Getenv("SQL_DSN") == "" && os.Getenv("SQLITE_PATH") == "" {
+// InitHistoryWorkerDatabases waits for the stores the worker needs. The master
+// gateway owns their migrations, including when the log database is separate.
+func InitHistoryWorkerDatabases(ctx context.Context) (resultErr error) {
+	mainDSN, logDSN := os.Getenv("SQL_DSN"), os.Getenv("LOG_SQL_DSN")
+	if mainDSN == "" && os.Getenv("SQLITE_PATH") == "" {
 		return errors.New("history worker requires an explicit SQL_DSN or SQLITE_PATH")
 	}
-	database, dbType, err := chooseDB("SQL_DSN", false)
-	if err != nil {
-		return err
+	if isClickHouseDSN(mainDSN) || isClickHouseDSN(logDSN) {
+		return errors.New("history worker requires relational databases with stable numeric log IDs")
 	}
-	DB, LOG_DB = database, database
-	common.SetDatabaseTypes(dbType, dbType)
-	if os.Getenv("LOG_SQL_DSN") != "" {
-		logs, logType, err := chooseDB("LOG_SQL_DSN", true)
-		if err != nil {
-			_ = CloseDB()
-			return err
+	var database, logs *gorm.DB
+	var dbType, logType common.DatabaseType
+	defer func() {
+		if resultErr != nil {
+			if logs != nil && logs != database {
+				_ = closeDB(logs)
+			}
+			if database != nil {
+				_ = closeDB(database)
+			}
 		}
-		LOG_DB = logs
-		common.SetLogDatabaseType(logType)
-	}
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		_ = CloseDB()
-		return errors.New("history worker requires a log database with stable numeric log IDs")
-	}
-	initCol()
-	for _, db := range []*gorm.DB{DB, LOG_DB} {
-		pool, err := db.DB()
-		if err != nil {
-			_ = CloseDB()
-			return err
+	}()
+
+	const retryInterval = 5 * time.Second
+	ticker := time.NewTicker(retryInterval)
+	defer ticker.Stop()
+	var lastLog time.Time
+	for ctx.Err() == nil {
+		var err error
+		if database == nil {
+			database, dbType, err = openHistoryWorkerDatabase("SQL_DSN", false)
 		}
-		pool.SetMaxOpenConns(4)
-		pool.SetMaxIdleConns(2)
-		pool.SetConnMaxLifetime(time.Minute)
+		if err == nil && logs == nil {
+			logs, logType = database, dbType
+			if logDSN != "" {
+				logs, logType, err = openHistoryWorkerDatabase("LOG_SQL_DSN", true)
+			}
+		}
+		if err == nil {
+			probeCtx, cancel := context.WithTimeout(ctx, retryInterval)
+			var interval Option
+			interval, err = checkHistoryWorkerSchema(probeCtx, database, logs)
+			cancel()
+			if err == nil {
+				DB, LOG_DB = database, logs
+				common.SetDatabaseTypes(dbType, logType)
+				initCol()
+				if minutes, err := strconv.Atoi(interval.Value); err == nil && minutes > 0 {
+					common.DataExportInterval = minutes
+				}
+				return nil
+			}
+		}
+		if ctx.Err() == nil && time.Since(lastLog) >= time.Minute {
+			common.SysLog(common.LogText("history worker waiting for database readiness: %v", err))
+			lastLog = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	return ctx.Err()
+}
+
+func openHistoryWorkerDatabase(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error) {
+	db, dbType, err := chooseDB(envName, isLog)
+	if err == nil {
+		var pool *sql.DB
+		pool, err = db.DB()
+		if err == nil {
+			pool.SetMaxOpenConns(4)
+			pool.SetMaxIdleConns(2)
+			pool.SetConnMaxLifetime(time.Minute)
+			return db, dbType, nil
+		}
+	}
+	if db != nil {
+		_ = closeDB(db)
+	}
+	return nil, "", fmt.Errorf("open %s: %w", envName, sanitizeDBError(err))
+}
+
+func checkHistoryWorkerSchema(ctx context.Context, database, logs *gorm.DB) (Option, error) {
+	for _, store := range []struct {
+		db     *gorm.DB
+		tables []any
+	}{
+		{database, []any{&SystemTask{}, &SystemTaskLock{}, &QuotaData{}, &DashboardTokenCorrection{},
+			&DashboardTokenBackfillState{}, &DashboardRebuiltQuotaData{}, &DashboardRebuiltQuotaHour{}}},
+		{logs, []any{&Log{}, &ReconciliationArchiveState{}, &ReconciliationDailySummary{}}},
+	} {
+		probe := store.db.WithContext(ctx).Session(&gorm.Session{QueryFields: true, Logger: gormlogger.Discard})
+		for _, table := range store.tables {
+			// Qualified column names detect partial migrations, even on empty tables.
+			query := probe.Where("1 = 0")
+			if _, ok := table.(*QuotaData); ok {
+				// The live dashboard computes this field in its report query.
+				query = query.Omit("LegacyCount")
+			}
+			if err := query.Find(table).Error; err != nil {
+				return Option{}, fmt.Errorf("check %T: %w", table, sanitizeDBError(err))
+			}
+		}
+	}
+	// The archive upsert relies on the unique day/user/model key.
+	if !logs.WithContext(ctx).Session(&gorm.Session{Logger: gormlogger.Discard}).
+		Migrator().HasIndex(&ReconciliationDailySummary{}, "idx_reconciliation_daily_dimension") {
+		return Option{}, errors.New("reconciliation archive index is not ready")
 	}
 	var interval Option
-	err = DB.Where(commonKeyCol+" = ?", "DataExportInterval").Take(&interval).Error
+	err := database.WithContext(ctx).Session(&gorm.Session{QueryFields: true, Logger: gormlogger.Discard}).
+		Where(&Option{Key: "DataExportInterval"}).Take(&interval).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		_ = CloseDB()
-		return err
+		return Option{}, fmt.Errorf("read dashboard export interval: %w", sanitizeDBError(err))
 	}
-	if minutes, err := strconv.Atoi(interval.Value); err == nil && minutes > 0 {
-		common.DataExportInterval = minutes
-	}
-	return nil
+	return interval, nil
 }
 
 func InitLogDB() (err error) {

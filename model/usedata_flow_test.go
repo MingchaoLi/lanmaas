@@ -367,6 +367,7 @@ func TestTokenStatisticsStartupMigrationMatrix(t *testing.T) {
 				t.Cleanup(func() { common.SQLitePath = previous })
 			}
 			t.Setenv("TOKEN_STARTUP_TEST_DSN", dsn)
+			t.Setenv("LOG_SQL_DSN", "")
 			db, _, err := chooseDB("TOKEN_STARTUP_TEST_DSN", false)
 			require.NoError(t, err)
 			sqlDB, err := db.DB()
@@ -386,16 +387,33 @@ func TestTokenStatisticsStartupMigrationMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database version: %s", version)
+			_, err = checkHistoryWorkerSchema(t.Context(), db, db)
+			require.Error(t, err, "an empty schema cannot be used by the worker")
+
 			// Exercise the actual startup migration twice on a fresh database.
 			require.NoError(t, migrateDB())
 			require.NoError(t, migrateDB())
+			_, err = checkHistoryWorkerSchema(t.Context(), db, db)
+			require.NoError(t, err, "migrated tables are ready even without any options or log entries")
+
 			// The local release tag v1.0.0-rc.35 has exactly the same QuotaData
 			// schema as HEAD before this change. Remove only the new column.
 			require.NoError(t, db.Migrator().DropColumn(&QuotaData{}, "TokenUsageVersion"))
+			_, err = checkHistoryWorkerSchema(t.Context(), db, db)
+			require.Error(t, err, "the worker must wait for a partially migrated main store")
 			old := QuotaData{UserID: 1, Username: "history", ModelName: "glm-5.3-flash", CreatedAt: 3600, TokenUsed: 297, Count: 1, Quota: 5597}
 			require.NoError(t, db.Omit("TokenUsageVersion").Create(&old).Error)
 			require.NoError(t, migrateDB())
+			require.NoError(t, db.Migrator().DropColumn(&ReconciliationDailySummary{}, "TokenTotal"))
+			_, err = checkHistoryWorkerSchema(t.Context(), db, db)
+			require.Error(t, err, "the worker must also wait for the reconciliation schema")
 			require.NoError(t, migrateDB())
+			require.NoError(t, db.Migrator().DropIndex(&ReconciliationDailySummary{}, "idx_reconciliation_daily_dimension"))
+			_, err = checkHistoryWorkerSchema(t.Context(), db, db)
+			require.Error(t, err, "the worker must wait for the archive upsert index")
+			require.NoError(t, migrateDB())
+			_, err = checkHistoryWorkerSchema(t.Context(), db, db)
+			require.NoError(t, err)
 			var preserved QuotaData
 			require.NoError(t, db.First(&preserved, old.Id).Error)
 			assert.Equal(t, old, preserved)
