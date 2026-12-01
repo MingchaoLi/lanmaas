@@ -28,7 +28,6 @@ func TestGetOpenAIVideoRouteRendersJimengTask(t *testing.T) {
 	t.Setenv("SQL_DSN", "")
 	wasMasterForMigration := common.IsMasterNode
 	common.IsMasterNode = true
-	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
 	common.IsMasterNode = wasMasterForMigration
 	database := model.DB

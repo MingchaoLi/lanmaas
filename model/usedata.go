@@ -3,12 +3,13 @@ package model
 import (
 	"errors"
 	"fmt"
-	"gorm.io/gorm/clause"
+	"maps"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // QuotaData 柱状图数据
@@ -18,7 +19,6 @@ type QuotaData struct {
 	VerifiedRawTokens   int    `json:"verified_raw_tokens,omitempty" gorm:"not null;default:0"`
 	VerifiedTotalTokens int    `json:"verified_total_tokens,omitempty" gorm:"not null;default:0"`
 	flushID             string `gorm:"-"`
-	sealed              bool   `gorm:"-"`
 	LegacyCount         int    `json:"legacy_count" gorm:"->;-:migration"`
 	Id                  int    `json:"id"`
 	UserID              int    `json:"user_id" gorm:"index"`
@@ -63,6 +63,16 @@ func UpdateQuotaData() {
 
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
+var quotaDataFlushLock sync.Mutex
+var quotaDataRequests sync.WaitGroup
+
+// TrackQuotaDataRequest keeps completed requests from racing the shutdown flush.
+func TrackQuotaDataRequest() func() {
+	quotaDataRequests.Add(1)
+	return quotaDataRequests.Done
+}
+
+func WaitForQuotaDataRequests() { quotaDataRequests.Wait() }
 
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
@@ -88,13 +98,7 @@ func logQuotaDataCache(quotaData *QuotaData) {
 		cachedQuotaData.VerifiedTotalTokens += quotaData.VerifiedTotalTokens
 		quotaData = cachedQuotaData
 	}
-	if quotaData.flushID == "" {
-		quotaData.flushID = common.GetUUID()
-	}
 	CacheQuotaData[key] = quotaData
-	if err := persistQuotaDataBatch(quotaData); err != nil {
-		common.SysError(err.Error())
-	}
 }
 
 func LogQuotaData(params QuotaDataLogParams) {
@@ -122,58 +126,41 @@ func LogQuotaData(params QuotaDataLogParams) {
 		}
 		quotaData.VerifiedRawTokens = quotaData.TokenUsed
 	}
-	if quotaDataCompatibilityMode.Load() == "rc10" {
-		quotaData.UseGroup, quotaData.NodeName = "", ""
-		quotaData.TokenID, quotaData.ChannelID = 0, 0
-	}
 	CacheQuotaDataLock.Lock()
 	defer CacheQuotaDataLock.Unlock()
 	logQuotaDataCache(quotaData)
 }
 
 // SaveQuotaDataCache retains failed immutable batches. A committed receipt makes
-// retry after an ambiguous commit harmless, including another replica's flush.
+// retry after an ambiguous commit harmless.
 func SaveQuotaDataCache() error {
+	quotaDataFlushLock.Lock()
+	defer quotaDataFlushLock.Unlock()
+
+	// Swap the cache before doing I/O so requests can keep accumulating usage.
 	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	keys := make([]string, 0, len(CacheQuotaData))
-	for key := range CacheQuotaData {
-		keys = append(keys, key)
-	}
+	batches := CacheQuotaData
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+
+	retries := make(map[string]*QuotaData)
 	var failures []error
-	for _, key := range keys {
-		data := CacheQuotaData[key]
-		if !data.sealed {
-			if data.flushID == "" {
-				data.flushID = common.GetUUID()
-			}
-			data.sealed = true
-			delete(CacheQuotaData, key)
+	for key, data := range batches {
+		if data.flushID == "" {
+			data.flushID = common.GetUUID()
 			key += "\x00" + data.flushID
-			CacheQuotaData[key] = data
-		}
-		if err := persistQuotaDataBatch(data); err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		if quotaDataStaged() {
-			continue
 		}
 		if err := applyQuotaDataBatch(data); err != nil {
+			retries[key] = data
 			failures = append(failures, err)
-			continue
 		}
-		if err := removeQuotaDataBatch(data); err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		delete(CacheQuotaData, key)
 	}
-	if len(failures) > 0 {
-		return errors.Join(failures...)
+	if len(retries) > 0 {
+		CacheQuotaDataLock.Lock()
+		maps.Copy(CacheQuotaData, retries)
+		CacheQuotaDataLock.Unlock()
 	}
-	quotaJournalUnavailable.Store(false)
-	return nil
+	return errors.Join(failures...)
 }
 
 func applyQuotaDataBatch(data *QuotaData) error {

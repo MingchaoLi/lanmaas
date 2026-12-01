@@ -31,7 +31,6 @@ func TestMultiKeyEnableRestoresOnlyExhaustedChannels(t *testing.T) {
 	common.SQLitePath = filepath.Join(t.TempDir(), "channel.db")
 	wasMasterForMigration := common.IsMasterNode
 	common.IsMasterNode = true
-	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
 	common.IsMasterNode = wasMasterForMigration
 	database := model.DB

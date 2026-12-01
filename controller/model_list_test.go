@@ -87,7 +87,6 @@ func initModelListColumnNames(t *testing.T) {
 
 	wasMasterForMigration := common.IsMasterNode
 	common.IsMasterNode = true
-	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
 	common.IsMasterNode = wasMasterForMigration
 	if model.DB != nil {

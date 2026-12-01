@@ -1,22 +1,18 @@
 package model
 
 import (
-	"bufio"
 	"context"
-	"fmt"
-	"github.com/stretchr/testify/assert"
-	"gorm.io/gorm"
-	"io"
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func seedFlowQuotaData(t *testing.T, quotaData QuotaData) {
@@ -188,7 +184,7 @@ func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 		TokenUsed: 10,
 	})
 
-	SaveQuotaDataCache()
+	require.NoError(t, SaveQuotaDataCache())
 
 	var rows []QuotaData
 	require.NoError(t, DB.Order("quota DESC").Find(&rows).Error)
@@ -319,9 +315,9 @@ func TestTokenStatisticsDatabaseMatrix(t *testing.T) {
 			assert.True(t, db.Migrator().HasIndex(&QuotaData{}, "idx_qdt_model_user_name"))
 			params := QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: old.ModelName, CreatedAt: 3601, UseGroup: "vip", TokenUsed: 213929, Quota: 100, TokenUsageVersion: 1}
 			LogQuotaData(params)
-			SaveQuotaDataCache()
+			require.NoError(t, SaveQuotaDataCache())
 			LogQuotaData(params)
-			SaveQuotaDataCache()
+			require.NoError(t, SaveQuotaDataCache())
 			var stored []QuotaData
 			require.NoError(t, db.Order("id").Find(&stored).Error)
 			require.Len(t, stored, 1, "legacy writers must match exactly one row")
@@ -433,19 +429,16 @@ func TestQuotaDataUpgradeRollbackDatabaseMatrix(t *testing.T) {
 			DB, CacheQuotaData = db, make(map[string]*QuotaData)
 			common.SetDatabaseTypes(typ, typ)
 			t.Cleanup(func() {
-				CloseQuotaDataStorage()
 				DB, CacheQuotaData = oldDB, oldCache
 				common.SetDatabaseTypes(oldMain, oldLog)
-				quotaDataCompatibilityMode.Store("")
 				sqlDB, closeErr := db.DB()
 				require.NoError(t, closeErr)
 				require.NoError(t, sqlDB.Close())
 			})
-			for _, table := range []any{&QuotaData{}, &QuotaDataArchive{}, &QuotaDataProtocol{}, &QuotaDataSpool{}, &QuotaDataSpool{}, &BillingSettlementReceipt{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}} {
+			for _, table := range []any{&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &BillingSettlementReceipt{}} {
 				require.NoError(t, db.Migrator().DropTable(table))
 			}
-			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataProtocol{}, &QuotaDataSpool{}, &QuotaDataSpool{}, &BillingSettlementReceipt{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}))
-			t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &BillingSettlementReceipt{}))
 			versionSQL := "SELECT version()"
 			if dialect == "sqlite" {
 				versionSQL = "SELECT sqlite_version()"
@@ -461,7 +454,7 @@ func TestQuotaDataUpgradeRollbackDatabaseMatrix(t *testing.T) {
 			require.Error(t, SaveQuotaDataCache())
 			require.Len(t, CacheQuotaData, 1)
 			require.NoError(t, db.AutoMigrate(&QuotaData{}))
-			require.NoError(t, InitializeQuotaDataStorage("rc45"))
+			require.NoError(t, migrateQuotaDataCompatibility(db))
 			require.NoError(t, CheckQuotaDataReady())
 			require.NoError(t, SaveQuotaDataCache())
 			require.Empty(t, CacheQuotaData)
@@ -477,9 +470,8 @@ func TestQuotaDataUpgradeRollbackDatabaseMatrix(t *testing.T) {
 				{TokenUsageVersion: 1, UserID: 2, Username: "mixed", ModelName: "m", CreatedAt: 7200, UseGroup: "vip", TokenID: 4, ChannelID: 15, NodeName: "node-a", Count: 1, Quota: 200, TokenUsed: 20},
 			}
 			require.NoError(t, db.Create(&history).Error)
-			require.Error(t, CheckQuotaDataRollback(db, "rc45"))
-			require.NoError(t, InitializeQuotaDataStorage("rc45"))
-			require.NoError(t, InitializeQuotaDataStorage("rc45"))
+			require.NoError(t, migrateQuotaDataCompatibility(db))
+			require.NoError(t, migrateQuotaDataCompatibility(db))
 			var archived int64
 			require.NoError(t, db.Model(&QuotaDataArchive{}).Count(&archived).Error)
 			assert.EqualValues(t, 2, archived)
@@ -496,8 +488,6 @@ func TestQuotaDataUpgradeRollbackDatabaseMatrix(t *testing.T) {
 			raw := 4
 			LogQuotaData(QuotaDataLogParams{TokenUsageVersion: 1, RawTokenUsed: &raw, UserID: 2, Username: "mixed", ModelName: "m", CreatedAt: 7201, UseGroup: "vip", TokenID: 4, ChannelID: 15, NodeName: "node-a", TokenUsed: 400, Quota: 50})
 			require.NoError(t, SaveQuotaDataCache())
-			require.NoError(t, CheckQuotaDataRollback(db, "rc45"))
-			require.Error(t, CheckQuotaDataRollback(db, "rc10"))
 			rows, err = GetAllQuotaDates(7200, 7200, "")
 			require.NoError(t, err)
 			assert.Equal(t, 4, rows[0].Count)
@@ -505,196 +495,73 @@ func TestQuotaDataUpgradeRollbackDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 460, rows[0].TokenUsed)
 			assert.Equal(t, 3, rows[0].LegacyCount)
 
-			// A durable batch survives failure and restart; a commit whose acknowledgement
-			// was lost is not applied twice when the same on-disk batch is replayed.
-			LogQuotaData(QuotaDataLogParams{UserID: 3, Username: "restart", ModelName: "m", CreatedAt: 10801, TokenUsed: 5, Quota: 7})
-			var pending *QuotaData
-			for _, data := range CacheQuotaData {
-				pending = data
-			}
-			require.NotNil(t, pending)
-			require.NoError(t, applyQuotaDataBatch(pending))
-			config := quotaJournal.Swap(nil)
-			require.NotNil(t, config)
-			common.UnlockFile(config.Lock)
-			require.NoError(t, config.Lock.Close())
-			if config.Gate != nil {
-				common.UnlockFile(config.Gate)
-				require.NoError(t, config.Gate.Close())
-			}
-			CacheQuotaData = make(map[string]*QuotaData)
-			require.NoError(t, initializeQuotaDataJournal())
-			require.Len(t, CacheQuotaData, 1)
-			require.NoError(t, SaveQuotaDataCache())
-			require.Empty(t, CacheQuotaData)
-			rows, err = GetAllQuotaDates(10800, 10800, "")
-			require.NoError(t, err)
-			require.Len(t, rows, 1)
-			assert.Equal(t, 1, rows[0].Count)
-			assert.Equal(t, 7, rows[0].Quota)
-			assert.Equal(t, 5, rows[0].TokenUsed)
-		})
-	}
-}
+			t.Run("accumulate during flush and retry without duplicate usage", func(t *testing.T) {
+				first := QuotaDataLogParams{UserID: 3, Username: "retry", ModelName: "m", CreatedAt: 10801, TokenUsed: 5, Quota: 7}
+				LogQuotaData(first)
 
-func TestQuotaDataStagingFencesLegacyFirstInsert(t *testing.T) {
-	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
-		t.Run(dialect, func(t *testing.T) {
-			oldDB, oldCache := DB, CacheQuotaData
-			oldMode := quotaDataCompatibilityMode.Load()
-			previousPath := common.SQLitePath
-			common.SQLitePath = filepath.Join(t.TempDir(), "phase.db")
-			dsn := "local"
-			if dialect == "mysql" {
-				dsn = os.Getenv("QUOTA_UPGRADE_MYSQL_DSN")
-			} else if dialect == "postgres" {
-				dsn = os.Getenv("QUOTA_UPGRADE_POSTGRES_DSN")
-			}
-			if dsn == "" {
-				t.Skip("isolated phase database not configured")
-			}
-			t.Setenv("QUOTA_PHASE_DSN", dsn)
-			db, typ, err := chooseDB("QUOTA_PHASE_DSN", false)
-			require.NoError(t, err)
-			DB, CacheQuotaData = db, make(map[string]*QuotaData)
-			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
-			common.SetDatabaseTypes(typ, typ)
-			t.Cleanup(func() { common.SetDatabaseTypes(oldMain, oldLog) })
-			t.Cleanup(func() {
-				CloseQuotaDataStorage()
-				DB, CacheQuotaData = oldDB, oldCache
-				common.SQLitePath = previousPath
-				if oldMode != nil {
-					quotaDataCompatibilityMode.Store(oldMode)
-				} else {
-					quotaDataCompatibilityMode.Store("")
+				receiptStarted := make(chan string, 1)
+				allowCommit := make(chan struct{})
+				injectedErr := errors.New("flush acknowledgement fixture")
+				var firstReceipt sync.Once
+				require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:block_first_dashboard_receipt", func(tx *gorm.DB) {
+					if receipt, ok := tx.Statement.Dest.(*QuotaDataBatchReceipt); ok {
+						firstReceipt.Do(func() {
+							receiptStarted <- receipt.Id
+							<-allowCommit
+							tx.AddError(injectedErr)
+						})
+					}
+				}))
+				defer db.Callback().Create().Remove("test:block_first_dashboard_receipt")
+
+				var participants sync.WaitGroup
+				release := sync.OnceFunc(func() { close(allowCommit) })
+				defer func() {
+					release()
+					participants.Wait()
+				}()
+				timeout, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				flush := make(chan error, 1)
+				participants.Go(func() { flush <- SaveQuotaDataCache() })
+
+				var receiptID string
+				select {
+				case receiptID = <-receiptStarted:
+					require.NotEmpty(t, receiptID)
+				case <-timeout.Done():
+					t.Fatal("flush did not reach the receipt write")
 				}
+				accumulated := make(chan struct{})
+				participants.Go(func() {
+					next := first
+					next.TokenUsed, next.Quota = 11, 13
+					LogQuotaData(next)
+					close(accumulated)
+				})
+				select {
+				case <-accumulated:
+				case <-timeout.Done():
+					t.Fatal("accumulation blocked behind the database flush")
+				}
+
+				release()
+				require.ErrorIs(t, <-flush, injectedErr)
+				// Simulate a successful commit whose acknowledgement was lost.
+				// The next flush must recognize that receipt and write the new usage once.
+				require.NoError(t, applyQuotaDataBatch(&QuotaData{
+					flushID: receiptID, UserID: first.UserID, Username: first.Username, ModelName: first.ModelName,
+					CreatedAt: 10800, Count: 1, TokenUsed: first.TokenUsed, Quota: first.Quota,
+				}))
+				require.NoError(t, SaveQuotaDataCache())
+				require.NoError(t, SaveQuotaDataCache())
+				rows, err := GetAllQuotaDates(10800, 10800, "")
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				assert.Equal(t, 2, rows[0].Count)
+				assert.Equal(t, 20, rows[0].Quota)
+				assert.Equal(t, 16, rows[0].TokenUsed)
 			})
-			for _, table := range []any{&QuotaData{}, &QuotaDataArchive{}, &QuotaDataProtocol{}, &QuotaDataSpool{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &BillingSettlementReceipt{}} {
-				require.NoError(t, db.Migrator().DropTable(table))
-			}
-			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataProtocol{}, &QuotaDataSpool{}, &BillingSettlementReceipt{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}))
-			t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
-			gate := filepath.Join(t.TempDir(), "cutover.lock")
-			t.Setenv("QUOTA_DATA_CUTOVER_LOCK", gate)
-			require.NoError(t, InitializeQuotaDataStorage("rc45", "staging"))
-			// Old SELECT has already observed the empty hour. New arrivals must not
-			// compete with its forthcoming CREATE, even though requests can complete.
-			var before int64
-			require.NoError(t, db.Model(&QuotaData{}).Count(&before).Error)
-			assert.Zero(t, before)
-			LogQuotaData(QuotaDataLogParams{UserID: 77, Username: "mixed", ModelName: "m", CreatedAt: 3601, Quota: 100, TokenUsed: 10})
-			require.NoError(t, SaveQuotaDataCache())
-			require.Len(t, CacheQuotaData, 1)
-			require.NoError(t, db.Model(&QuotaData{}).Count(&before).Error)
-			assert.Zero(t, before)
-			legacy := QuotaData{UserID: 77, Username: "mixed", ModelName: "m", CreatedAt: 3600, Quota: 200, TokenUsed: 20, Count: 1}
-			require.NoError(t, db.Create(&legacy).Error)
-			oldWrite := db.Model(&QuotaData{}).Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?", 77, "mixed", "m", 3600, "", 0, 0, "").Updates(map[string]any{"count": gorm.Expr("count + 1"), "quota": gorm.Expr("quota + 300"), "token_used": gorm.Expr("token_used + 30")})
-			require.NoError(t, oldWrite.Error)
-			assert.EqualValues(t, 1, oldWrite.RowsAffected)
-			require.ErrorContains(t, quotaDataTransition(db, "rc45", "activate"), "still active")
-			CloseQuotaDataStorage()
-			require.ErrorContains(t, quotaDataTransition(db, "rc45", "rollback"), "durable batches")
-			require.NoError(t, quotaDataTransition(db, "rc45", "activate"))
-			CacheQuotaData = make(map[string]*QuotaData)
-			require.NoError(t, InitializeQuotaDataStorage("rc45"))
-			require.NoError(t, SaveQuotaDataCache())
-			rows, err := GetAllQuotaDates(3600, 3600, "")
-			require.NoError(t, err)
-			require.Len(t, rows, 1)
-			assert.Equal(t, 3, rows[0].Count)
-			assert.Equal(t, 600, rows[0].Quota)
-			assert.Equal(t, 60, rows[0].TokenUsed)
-			CloseQuotaDataStorage()
-			require.NoError(t, quotaDataTransition(db, "rc45", "rollback"))
-			require.ErrorContains(t, InitializeQuotaDataStorage("rc45"), "fenced")
 		})
 	}
-}
-
-func TestQuotaDataFenceRecheckedAfterLock(t *testing.T) {
-	for _, scenario := range []string{"starter", "transition"} {
-		t.Run(scenario, func(t *testing.T) {
-			oldDB, oldPath := DB, common.SQLitePath
-			common.SQLitePath = filepath.Join(t.TempDir(), "race.db")
-			t.Setenv("QUOTA_FENCE_DSN", "local")
-			t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
-			db, _, err := chooseDB("QUOTA_FENCE_DSN", false)
-			require.NoError(t, err)
-			DB = db
-			t.Cleanup(func() { CloseQuotaDataStorage(); DB, common.SQLitePath = oldDB, oldPath })
-			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataProtocol{}, &QuotaDataSpool{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &BillingSettlementReceipt{}))
-			protocol := QuotaDataProtocol{Id: 1, Version: 2, Mode: "rc45", Phase: "active", StorageID: common.GetUUID(), GatePath: filepath.Join(t.TempDir(), "guard")}
-			require.NoError(t, db.Create(&protocol).Error)
-			var seen atomic.Int32
-			require.NoError(t, db.Callback().Query().After("gorm:query").Register("controlled_cutover", func(tx *gorm.DB) {
-				if tx.Statement.Table == "quota_data_protocols" && seen.Add(1) == 1 {
-					require.NoError(t, quotaDataTransition(db, "rc45", "rollback"))
-				}
-			}))
-			defer db.Callback().Query().Remove("controlled_cutover")
-			if scenario == "starter" {
-				require.ErrorContains(t, initializeQuotaDataJournal(), "generation changed")
-			} else {
-				require.ErrorContains(t, quotaDataTransition(db, "rc45", "activate"), "staged bridge")
-			}
-			require.NoError(t, db.First(&protocol, 1).Error)
-			assert.Equal(t, "legacy", protocol.Phase)
-		})
-	}
-}
-
-func TestQuotaDataInheritedGuardSurvivesLauncherClose(t *testing.T) {
-	if os.Getenv("QUOTA_GUARD_CHILD") == "1" {
-		for _, fd := range []uintptr{3, 4} {
-			file := os.NewFile(fd, "inherited-guard")
-			_, err := file.Stat()
-			require.NoError(t, err)
-		}
-		fmt.Println("GUARD_READY")
-		_, err := io.Copy(io.Discard, os.Stdin)
-		require.NoError(t, err)
-		return
-	}
-	oldDB, oldPath := DB, common.SQLitePath
-	common.SQLitePath = filepath.Join(t.TempDir(), "inherited.db")
-	t.Setenv("SQL_DSN", "local")
-	db, _, err := chooseDB("SQL_DSN", false)
-	require.NoError(t, err)
-	DB = db
-	t.Cleanup(func() { DB, common.SQLitePath = oldDB, oldPath })
-	require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataProtocol{}, &QuotaDataSpool{}))
-	protocol := QuotaDataProtocol{Id: 1, Version: 2, Mode: "rc45", Phase: "staging", StorageID: common.GetUUID(), GatePath: filepath.Join(t.TempDir(), "guard")}
-	require.NoError(t, db.Create(&protocol).Error)
-	guards, err := LockLegacyQuotaDataWriter("rc45")
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQuotaDataInheritedGuardSurvivesLauncherClose$")
-	child.Env = append(os.Environ(), "QUOTA_GUARD_CHILD=1")
-	child.ExtraFiles = guards
-	input, err := child.StdinPipe()
-	require.NoError(t, err)
-	output, err := child.StdoutPipe()
-	require.NoError(t, err)
-	require.NoError(t, child.Start())
-	defer func() { _ = input.Close(); _ = child.Process.Kill() }()
-	reader := bufio.NewReader(output)
-	for {
-		line, err := reader.ReadString('\n')
-		require.NoError(t, err)
-		if strings.Contains(line, "GUARD_READY") {
-			break
-		}
-	}
-	for _, guard := range guards {
-		require.NoError(t, guard.Close())
-	}
-	require.ErrorContains(t, quotaDataTransition(db, "rc45", "activate"), "still active")
-	_, err = LockLegacyQuotaDataWriter("rc45")
-	require.ErrorContains(t, err, "only one")
-	require.NoError(t, input.Close())
-	require.NoError(t, child.Wait())
-	require.NoError(t, quotaDataTransition(db, "rc45", "activate"))
 }

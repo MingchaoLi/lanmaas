@@ -72,7 +72,6 @@ func main() {
 	}
 
 	err := InitResources()
-	defer model.CloseQuotaDataStorage()
 	if err != nil {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
@@ -271,7 +270,7 @@ func main() {
 			if err := model.SaveQuotaDataCache(); err == nil {
 				break
 			} else {
-				common.SysError(common.LogText("dashboard drain failed; retained durable batches: %v", err))
+				common.SysError(common.LogText("dashboard drain failed; retrying buffered batches: %v", err))
 			}
 			time.Sleep(time.Second)
 		}

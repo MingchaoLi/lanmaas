@@ -63,7 +63,6 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	t.Setenv("LOG_SQL_DSN", "")
 	wasMasterForMigration := common.IsMasterNode
 	common.IsMasterNode = true
-	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
 	common.IsMasterNode = wasMasterForMigration
 	database = model.DB

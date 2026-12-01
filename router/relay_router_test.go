@@ -107,7 +107,6 @@ func setupRelayRouterTestDB(t *testing.T) {
 	require.NoError(t, os.Setenv("SQL_DSN", "local"))
 	wasMasterForMigration := common.IsMasterNode
 	common.IsMasterNode = true
-	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
 	common.IsMasterNode = wasMasterForMigration
 	model.LOG_DB = model.DB

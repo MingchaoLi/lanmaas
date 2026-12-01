@@ -61,7 +61,6 @@ func TestStreamFailureAccountingDatabaseMatrix(t *testing.T) {
 					driver = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
 				}
 			}
-			t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 			db, err := gorm.Open(driver, &gorm.Config{})
 			require.NoError(t, err)
 			sqlDB, err := db.DB()
@@ -101,7 +100,7 @@ func TestStreamFailureAccountingDatabaseMatrix(t *testing.T) {
 				common.SetDatabaseTypes(oldMainType, oldLogType)
 				common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = oldRedis, oldMemory, oldBatch, oldLogEnabled
 			})
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.BillingSettlementReceipt{}, &model.QuotaData{}, &model.QuotaDataWriterLock{}, &model.QuotaDataBatchReceipt{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.BillingSettlementReceipt{}, &model.QuotaData{}, &model.QuotaDataArchive{}, &model.QuotaDataWriterLock{}, &model.QuotaDataBatchReceipt{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 			versionQuery := "SELECT version()"
 			if dialect == common.DatabaseTypeSQLite {
@@ -180,10 +179,11 @@ func TestStreamFailureAccountingDatabaseMatrix(t *testing.T) {
 								require.NoError(t, db.Where("user_id = ?", 900000001).Delete(&model.QuotaData{}).Error)
 								require.NoError(t, logDB.Delete(&historicalLog).Error)
 							})
-							require.Error(t, model.CheckQuotaDataReady(), "replica must not admit traffic before migration")
-							require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.QuotaDataProtocol{}, &model.QuotaDataSpool{}, &model.BillingSettlementReceipt{}, &model.QuotaDataArchive{}, &model.QuotaDataWriterLock{}, &model.QuotaDataBatchReceipt{}))
-							require.NoError(t, model.InitializeQuotaDataStorage("rc45"))
-							require.NoError(t, model.InitializeQuotaDataStorage("rc45"))
+							require.Error(t, model.CheckQuotaDataReady(), "replica startup must wait for the dashboard schema migration")
+							for range 2 {
+								require.NoError(t, db.AutoMigrate(&model.QuotaData{}))
+								require.NoError(t, model.CheckQuotaDataReady())
+							}
 							var preserved model.QuotaData
 							require.NoError(t, db.First(&preserved, history.Id).Error)
 							assert.Equal(t, history, preserved)
@@ -299,13 +299,13 @@ func TestStreamFailureAccountingDatabaseMatrix(t *testing.T) {
 						assert.Equal(t, tc.wantCharge, dashboardTokens)
 						if tc.name == "inflight_upgrade" {
 							require.NoError(t, model.SaveQuotaDataCache())
-							require.NoError(t, model.CheckQuotaDataRollback(db, "rc45"))
 							// Released old WHERE updates one historical row, then an
 							// upgrade/restart must not replay the completed new charge.
 							oldWrite := db.Model(&model.QuotaData{}).Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?", 900000001, "archived-owner", "history", 3600, "", 0, 0, "").Updates(map[string]any{"count": gorm.Expr("count + 1"), "quota": gorm.Expr("quota + 300"), "token_used": gorm.Expr("token_used + 30")})
 							require.NoError(t, oldWrite.Error)
 							assert.EqualValues(t, 1, oldWrite.RowsAffected)
-							require.NoError(t, model.InitializeQuotaDataStorage("rc45"))
+							require.NoError(t, db.AutoMigrate(&model.QuotaData{}))
+							require.NoError(t, model.CheckQuotaDataReady())
 							require.NoError(t, model.SaveQuotaDataCache())
 							require.NoError(t, db.First(&storedUser, user.Id).Error)
 							require.NoError(t, db.First(&storedToken, token.Id).Error)

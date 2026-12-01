@@ -186,8 +186,8 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 }
 
 func InitDB() (err error) {
-	if err := ValidateAtomicBillingConfiguration(); err != nil {
-		return err
+	if common.BatchUpdateEnabled || os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
+		return errors.New("atomic billing requires synchronous quota writes; BATCH_UPDATE_ENABLED must be false")
 	}
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
@@ -200,15 +200,6 @@ func InitDB() (err error) {
 			db = db.Debug()
 		}
 		DB = db
-		if DB.Migrator().HasTable(&QuotaDataProtocol{}) {
-			var protocol QuotaDataProtocol
-			if err := DB.First(&protocol, 1).Error; err != nil {
-				return err
-			}
-			if protocol.Version != 2 || protocol.Phase == "legacy" {
-				return errors.New("dashboard generation is fenced or unsupported")
-			}
-		}
 		// MySQL charset/collation startup check: ensure Chinese-capable charset
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 			if err := checkMySQLChineseSupport(DB); err != nil {
@@ -230,9 +221,6 @@ func InitDB() (err error) {
 			if err := CheckQuotaDataReady(); err != nil {
 				return err
 			}
-			if err := initializeQuotaDataJournal(); err != nil {
-				return err
-			}
 			// Only the master node migrates. A node that cannot read the deadline
 			// keeps rejecting legacy access tokens instead of refusing to start.
 			if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
@@ -244,19 +232,10 @@ func InitDB() (err error) {
 			//_, _ = sqlDB.Exec("ALTER TABLE channels MODIFY model_mapping TEXT;") // TODO: delete this line when most users have upgraded
 		}
 		common.SysLog(common.LogText("database migration started"))
-		phase := "active"
-		if DB.Migrator().HasTable(&QuotaData{}) && !DB.Migrator().HasTable(&QuotaDataProtocol{}) {
-			phase = "staging"
-		}
-		mode := "rc45"
-		if DB.Migrator().HasTable(&QuotaData{}) && !DB.Migrator().HasColumn(&QuotaData{}, "NodeName") {
-			mode = "rc10"
-		}
-		err = migrateDB()
-		if err != nil {
+		if err = migrateDB(); err != nil {
 			return err
 		}
-		return InitializeQuotaDataStorage(mode, phase)
+		return migrateQuotaDataCompatibility(DB)
 	} else {
 		common.FatalLog(err)
 	}
@@ -298,15 +277,6 @@ func InitHistoryWorkerDatabases() error {
 		pool.SetMaxOpenConns(4)
 		pool.SetMaxIdleConns(2)
 		pool.SetConnMaxLifetime(time.Minute)
-	}
-	var protocol QuotaDataProtocol
-	if err = DB.Select("version", "phase").First(&protocol, 1).Error; err != nil {
-		_ = CloseDB()
-		return fmt.Errorf("read dashboard storage protocol for history worker: %w", err)
-	}
-	if protocol.Version != 2 || protocol.Phase != "active" {
-		_ = CloseDB()
-		return errors.New("history worker requires the dashboard storage cutover to be active")
 	}
 	var interval Option
 	err = DB.Where(commonKeyCol+" = ?", "DataExportInterval").Take(&interval).Error
@@ -447,11 +417,9 @@ func migrateDB() error {
 		&DashboardTokenBackfillState{},
 		&DashboardRebuiltQuotaData{},
 		&DashboardRebuiltQuotaHour{},
-		&QuotaDataProtocol{},
 		&QuotaDataWriterLock{},
 		&QuotaDataBatchReceipt{},
 		&QuotaDataArchive{},
-		&QuotaDataSpool{},
 		&BillingSettlementReceipt{},
 		&Task{},
 		&TaskPlugin{},

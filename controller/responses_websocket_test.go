@@ -61,7 +61,6 @@ func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 	common.SQLitePath = filepath.Join(t.TempDir(), "responses.db")
 	wasMasterForMigration := common.IsMasterNode
 	common.IsMasterNode = true
-	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	require.NoError(t, model.InitDB())
 	common.IsMasterNode = wasMasterForMigration
 	db := model.DB

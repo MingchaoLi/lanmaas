@@ -27,7 +27,3 @@ func LockFileExclusive(file *os.File, timeout time.Duration) error {
 	}
 }
 func UnlockFile(file *os.File) { _ = unix.Flock(int(file.Fd()), unix.LOCK_UN) }
-
-func LockFileShared(file *os.File) error {
-	return unix.Flock(int(file.Fd()), unix.LOCK_SH|unix.LOCK_NB)
-}

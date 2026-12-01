@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"net/http"
 
 	"github.com/gin-gonic/gin"
 )
@@ -24,10 +23,6 @@ func SetRelayRouter(router *gin.Engine) {
 		defer done()
 		service.StartRelayDiagnostics(c)
 		defer service.FinishRelayDiagnostics(c)
-		if err := model.QuotaDataAdmissionError(); err != nil {
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "gateway_unavailable", "message": "Gateway is temporarily unavailable"}})
-			return
-		}
 		c.Next()
 	})
 	router.Use(middleware.StatsMiddleware())
