@@ -72,12 +72,8 @@ func StartReconciliationArchiveTask() {
 		}
 		gopool.Go(func() {
 			logger.LogInfo(context.Background(), "reconciliation daily archive task started")
-			policy := &dashboardTokenBackfillHandler{}
 			for {
 				worked := runReconciliationArchiveOnce()
-				if !common.GetEnvOrDefaultBool("HISTORY_RECALC_DEDICATED", false) {
-					runReconciliationTokenArchive(context.Background(), policy.loadPolicy())
-				}
 				delay := reconciliationArchiveIdleDelay
 				if worked {
 					delay = reconciliationArchiveActiveDelay

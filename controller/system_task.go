@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"errors"
 	"net/http"
 	"strconv"
 
@@ -78,10 +77,6 @@ func CreateHistoryRebuildSystemTask(c *gin.Context) {
 		return
 	}
 	task, created, err := service.StartHistoryRebuild(c.Request.Context(), request)
-	if errors.Is(err, service.ErrDedicatedHistoryWorkerRequired) {
-		common.ApiErrorStatus(c, http.StatusBadRequest, err)
-		return
-	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

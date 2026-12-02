@@ -144,7 +144,7 @@ test.for([
   },
   {
     status: 400,
-    message: 'Enable a dedicated history worker before starting a rebuild',
+    message: 'invalid history rebuild request',
   },
 ])(
   'shows submission failure and keeps dates editable (HTTP $status)',
@@ -156,7 +156,7 @@ test.for([
       post.mockRejectedValue({
         response: {
           status,
-          data: { success: false, message, message_key: message },
+          data: { success: false, message },
         },
       })
     }

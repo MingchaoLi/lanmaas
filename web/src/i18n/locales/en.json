@@ -2210,7 +2210,6 @@
     "Enable": "Enable",
     "Enable {{parameter}}": "Enable {{parameter}}",
     "Enable 2FA": "Enable 2FA",
-    "Enable a dedicated history worker before starting a rebuild": "Enable a dedicated history worker before starting a rebuild",
     "Enable All": "Enable All",
     "Enable check-in feature": "Enable check-in feature",
     "Enable custom task plugins": "Enable custom task plugins",

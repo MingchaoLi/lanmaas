@@ -57,10 +57,6 @@ type dashboardTokenBackfillHandler struct {
 
 var _ ScheduledSystemTaskHandler = (*dashboardTokenBackfillHandler)(nil)
 
-func init() {
-	RegisterSystemTaskHandler(&dashboardTokenBackfillHandler{})
-}
-
 func (*dashboardTokenBackfillHandler) Type() string { return dashboardTokenBackfillTaskType }
 
 func (*dashboardTokenBackfillHandler) Interval() time.Duration { return dashboardTokenBackfillInterval }

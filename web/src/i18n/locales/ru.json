@@ -2210,7 +2210,6 @@
     "Enable": "Включить",
     "Enable {{parameter}}": "Включить {{parameter}}",
     "Enable 2FA": "Включить 2FA",
-    "Enable a dedicated history worker before starting a rebuild": "Перед пересчётом включите выделенный узел обработки истории.",
     "Enable All": "Включить все",
     "Enable check-in feature": "Включить функцию прибытия",
     "Enable custom task plugins": "Включить пользовательские плагины задач",

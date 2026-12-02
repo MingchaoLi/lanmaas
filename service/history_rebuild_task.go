@@ -11,8 +11,6 @@ import (
 
 const historyRebuildTaskType = "history_rebuild"
 
-var ErrDedicatedHistoryWorkerRequired = common.NewMessage("Enable a dedicated history worker before starting a rebuild")
-
 type historyRebuildPayload struct {
 	ReconciliationTokenBackfillRequest
 	Dashboard DashboardTokenRebuildRequest `json:"dashboard"`
@@ -35,9 +33,6 @@ type historyRebuildHandler struct {
 func (historyRebuildHandler) Type() string { return historyRebuildTaskType }
 
 func StartHistoryRebuild(ctx context.Context, request ReconciliationTokenBackfillRequest) (*model.SystemTask, bool, error) {
-	if !common.GetEnvOrDefaultBool("HISTORY_RECALC_DEDICATED", false) {
-		return nil, false, ErrDedicatedHistoryWorkerRequired
-	}
 	now := time.Now()
 	start, end, err := request.closedRange(now)
 	if err != nil {

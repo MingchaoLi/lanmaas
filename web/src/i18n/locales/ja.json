@@ -2210,7 +2210,6 @@
     "Enable": "有効にする",
     "Enable {{parameter}}": "{{parameter}}を有効化",
     "Enable 2FA": "2FA を有効にする",
-    "Enable a dedicated history worker before starting a rebuild": "履歴データを再集計する前に専用ワーカーノードを有効にしてください。",
     "Enable All": "すべて有効にする",
     "Enable check-in feature": "チェックイン機能を有効にする",
     "Enable custom task plugins": "カスタムタスクプラグインを有効化",

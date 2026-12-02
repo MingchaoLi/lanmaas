@@ -2210,7 +2210,6 @@
     "Enable": "啟用",
     "Enable {{parameter}}": "啟用 {{parameter}}",
     "Enable 2FA": "啟用 2FA",
-    "Enable a dedicated history worker before starting a rebuild": "請先啟用歷史回算專用節點，再送出工作。",
     "Enable All": "啟用全部",
     "Enable check-in feature": "啟用簽到功能",
     "Enable custom task plugins": "啟用自訂任務外掛",

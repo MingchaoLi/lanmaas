@@ -50,6 +50,7 @@ func TestMain(m *testing.M) {
 		&Channel{},
 		&QuotaData{},
 		&QuotaDataWriterLock{}, &QuotaDataBatchReceipt{},
+		&DashboardTokenCorrection{}, &DashboardRebuiltQuotaHour{}, &DashboardRebuiltQuotaData{},
 		&Ability{},
 		&TopUp{},
 		&SubscriptionPlan{},

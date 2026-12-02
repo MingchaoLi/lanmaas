@@ -109,7 +109,7 @@ func TestDashboardTokenBackfillDatabaseMatrix(t *testing.T) {
 				DB, LOG_DB = originalDB, originalLog
 				common.SetDatabaseTypes(originalMain, originalLogType)
 			})
-			t.Setenv("DASHBOARD_TOKEN_BACKFILL_START", "2026-08-01")
+			t.Setenv("DASHBOARD_TOKEN_BACKFILL_START", "")
 			if engine == common.DatabaseTypeSQLite {
 				var version string
 				require.NoError(t, main.Raw("select sqlite_version()").Scan(&version).Error)
@@ -154,9 +154,6 @@ func TestDashboardTokenBackfillDatabaseMatrix(t *testing.T) {
 				require.NoError(t, main.AutoMigrate(&QuotaData{}, &DashboardTokenCorrection{}, &DashboardTokenBackfillState{}, &DashboardRebuiltQuotaData{}, &DashboardRebuiltQuotaHour{}, &SystemTask{}, &SystemTaskLock{}))
 				require.True(t, main.Migrator().HasIndex(&QuotaData{}, "idx_qdt_created_at"))
 			}
-			result, err := RunDashboardTokenBackfill(t.Context(), older, end, nil)
-			require.NoError(t, err)
-			assert.Equal(t, DashboardTokenBackfillResult{Hour: recent, UpdatedBuckets: 1, UnmatchedBuckets: 3, UnverifiedLogs: 1}, result)
 			assertDashboardTokenTotals := func(known, paged int) {
 				t.Helper()
 				dashboard, err := GetQuotaDataByUserId(1, older, end)
@@ -167,6 +164,10 @@ func TestDashboardTokenBackfillDatabaseMatrix(t *testing.T) {
 				}
 				assert.Equal(t, map[string]int{"known": known, "filtered": 24, "purged": 12, "paged": paged, "open-hour": 12}, totals)
 			}
+			assertDashboardTokenTotals(19, 2002)
+			result, err := RunDashboardTokenBackfill(t.Context(), older, end, nil)
+			require.NoError(t, err)
+			assert.Equal(t, DashboardTokenBackfillResult{Hour: recent, UpdatedBuckets: 1, UnmatchedBuckets: 3, UnverifiedLogs: 1}, result)
 			assertDashboardTokenTotals(119, 2002)
 			checks := 0
 			result, err = RunDashboardTokenBackfill(t.Context(), older, end+hour, func(context.Context) string {
@@ -202,15 +203,12 @@ func TestDashboardTokenBackfillDatabaseMatrix(t *testing.T) {
 			require.NoError(t, main.Model(&QuotaData{}).Where("id = ?", buckets[0].Id).
 				Updates(map[string]any{"count": 3, "quota": 40, "token_used": 21}).Error)
 			assertDashboardTokenTotals(21, 3003)
-			t.Setenv("DASHBOARD_TOKEN_BACKFILL_START", "")
-			assertDashboardTokenTotals(21, 2002)
 			t.Run("manual repair keeps originals and rejects changed or partial sources", testDashboardHourlyRebuild)
 		})
 	}
 }
 
 func testDashboardHourlyRebuild(t *testing.T) {
-	t.Setenv("DASHBOARD_TOKEN_BACKFILL_START", "2026-08-01")
 	const hour = int64(time.Hour / time.Second)
 	closed := time.Now().Truncate(time.Hour).Add(-48 * time.Hour).Unix()
 	incomplete := closed - hour
@@ -259,6 +257,22 @@ func testDashboardHourlyRebuild(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, rebuilt.RebuiltBuckets)
 		assertDashboard(closed, map[string]int64{"model-a": 224, "model-b": 12})
+	}
+	mixed, err := GetQuotaDataByUserId(12, incomplete, closed)
+	require.NoError(t, err)
+	require.Len(t, mixed, 3)
+	for _, row := range mixed {
+		switch {
+		case row.CreatedAt == incomplete:
+			assert.Equal(t, 24, row.TokenUsed)
+			assert.Equal(t, 2, row.LegacyCount)
+		case row.ModelName == "model-a":
+			assert.Equal(t, 224, row.TokenUsed)
+			assert.Zero(t, row.LegacyCount)
+		default:
+			assert.Equal(t, 12, row.TokenUsed)
+			assert.Equal(t, 1, row.LegacyCount)
+		}
 	}
 	var stored []QuotaData
 	require.NoError(t, DB.Where("user_id = ?", 12).Order("id").Find(&stored).Error)

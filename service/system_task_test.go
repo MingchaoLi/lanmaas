@@ -92,16 +92,19 @@ func TestDashboardTokenBackfillReportsPausedRebuildAsIncomplete(t *testing.T) {
 
 func TestDedicatedHistoryWorkerClaimsOnlyRebuildTasks(t *testing.T) {
 	truncate(t)
-	t.Setenv("HISTORY_RECALC_DEDICATED", "true")
 	t.Setenv("DASHBOARD_TOKEN_BACKFILL_WINDOW", "09:00-09:00")
-	unrelated := &stubScheduledHandler{taskType: "unrelated"}
-	withSystemTaskRegistry(t, unrelated, &dashboardTokenBackfillHandler{}, reconciliationTokenBackfillHandler{})
-	assert.Equal(t, []SystemTaskHandler{unrelated}, gatewaySystemTaskHandlers())
 
-	pending, err := model.CreateSystemTask(unrelated.Type(), nil, nil)
-	require.NoError(t, err)
 	day := reconciliationReadyThrough(time.Now()).Format(time.DateOnly)
-	rebuild, _, err := StartReconciliationTokenBackfill(ReconciliationTokenBackfillRequest{StartDate: day, EndDate: day, SourceComplete: true})
+	rebuild, created, err := StartReconciliationTokenBackfill(ReconciliationTokenBackfillRequest{StartDate: day, EndDate: day, SourceComplete: true})
+	require.NoError(t, err)
+	require.True(t, created)
+	runSystemTaskClaimPass("gateway")
+	waiting, err := model.GetSystemTaskByTaskID(rebuild.TaskID)
+	require.NoError(t, err)
+	require.Equal(t, model.SystemTaskStatusPending, waiting.Status)
+	require.Empty(t, waiting.LockedBy)
+
+	pending, err := model.CreateSystemTask(model.SystemTaskTypeLogCleanup, nil, nil)
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})

@@ -300,7 +300,7 @@ func TestTokenStatisticsDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Migrator().DropTable(&QuotaData{}))
 			t.Cleanup(func() { _ = db.Migrator().DropTable(&QuotaData{}) })
 			// Reconstruct the released schema by removing only the new column.
-			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataWriterLock{}, &QuotaDataBatchReceipt{}))
+			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataWriterLock{}, &QuotaDataBatchReceipt{}, &DashboardTokenCorrection{}, &DashboardRebuiltQuotaHour{}, &DashboardRebuiltQuotaData{}))
 			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataWriterLock{}, &QuotaDataBatchReceipt{}))
 			require.NoError(t, db.Migrator().DropColumn(&QuotaData{}, "TokenUsageVersion"))
 			old := QuotaData{UserID: 1, Username: "alice", ModelName: "glm-5.3-flash", CreatedAt: 3600, UseGroup: "vip", TokenUsed: 297, Count: 1, Quota: 5597}
@@ -453,10 +453,10 @@ func TestQuotaDataUpgradeRollbackDatabaseMatrix(t *testing.T) {
 				require.NoError(t, closeErr)
 				require.NoError(t, sqlDB.Close())
 			})
-			for _, table := range []any{&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}} {
+			for _, table := range []any{&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &DashboardTokenCorrection{}, &DashboardRebuiltQuotaHour{}, &DashboardRebuiltQuotaData{}} {
 				require.NoError(t, db.Migrator().DropTable(table))
 			}
-			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}))
+			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &DashboardTokenCorrection{}, &DashboardRebuiltQuotaHour{}, &DashboardRebuiltQuotaData{}))
 			versionSQL := "SELECT version()"
 			if dialect == "sqlite" {
 				versionSQL = "SELECT sqlite_version()"

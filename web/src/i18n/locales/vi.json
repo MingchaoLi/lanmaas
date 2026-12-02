@@ -2210,7 +2210,6 @@
     "Enable": "Bật",
     "Enable {{parameter}}": "Bật {{parameter}}",
     "Enable 2FA": "Bật 2FA",
-    "Enable a dedicated history worker before starting a rebuild": "Hãy bật nút chuyên dụng xử lý lịch sử trước khi bắt đầu tính lại.",
     "Enable All": "Bật tất cả",
     "Enable check-in feature": "Bật tính năng điểm danh",
     "Enable custom task plugins": "Bật plugin tác vụ tùy chỉnh",

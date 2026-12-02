@@ -100,6 +100,7 @@ func TestStreamFailureAccountingDatabaseMatrix(t *testing.T) {
 				common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = oldRedis, oldMemory, oldBatch, oldLogEnabled
 			})
 			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.QuotaData{}, &model.QuotaDataArchive{}, &model.QuotaDataWriterLock{}, &model.QuotaDataBatchReceipt{}))
+			require.NoError(t, db.AutoMigrate(&model.DashboardTokenCorrection{}, &model.DashboardRebuiltQuotaHour{}, &model.DashboardRebuiltQuotaData{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 			versionQuery := "SELECT version()"
 			if dialect == common.DatabaseTypeSQLite {

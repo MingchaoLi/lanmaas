@@ -3,28 +3,12 @@ package service
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 )
-
-func gatewaySystemTaskHandlers() []SystemTaskHandler {
-	handlers := registeredSystemTaskHandlers()
-	if !common.GetEnvOrDefaultBool("HISTORY_RECALC_DEDICATED", false) {
-		return handlers
-	}
-	return slices.DeleteFunc(handlers, func(handler SystemTaskHandler) bool {
-		switch handler.Type() {
-		case dashboardTokenBackfillTaskType, reconciliationTokenBackfillTaskType:
-			return true
-		default:
-			return false
-		}
-	})
-}
 
 // RunHistoryWorker serves no HTTP traffic and processes rebuild tasks serially.
 // The regular master still owns migration and lease cleanup.

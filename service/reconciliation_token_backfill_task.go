@@ -33,8 +33,6 @@ type reconciliationTokenSkippedDay struct {
 
 type reconciliationTokenBackfillHandler struct{}
 
-func init() { RegisterSystemTaskHandler(reconciliationTokenBackfillHandler{}) }
-
 func (reconciliationTokenBackfillHandler) Type() string { return reconciliationTokenBackfillTaskType }
 
 func (request ReconciliationTokenBackfillRequest) closedRange(now time.Time) (time.Time, time.Time, error) {

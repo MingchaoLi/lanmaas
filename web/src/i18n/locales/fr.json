@@ -2210,7 +2210,6 @@
     "Enable": "Activer",
     "Enable {{parameter}}": "Activer {{parameter}}",
     "Enable 2FA": "Activer 2FA",
-    "Enable a dedicated history worker before starting a rebuild": "Activez un nœud de traitement dédié à l’historique avant de lancer le recalcul.",
     "Enable All": "Tout activer",
     "Enable check-in feature": "Activer la fonction de connexion",
     "Enable custom task plugins": "Activer les plugins de tâches personnalisés",

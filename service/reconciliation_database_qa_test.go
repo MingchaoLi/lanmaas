@@ -198,7 +198,6 @@ func runReconciliationDatabaseQA(t *testing.T, dsn, logDSN string) {
 	})
 
 	t.Run("combined history rebuild updates both reports and preserves charges", func(t *testing.T) {
-		t.Setenv("HISTORY_RECALC_DEDICATED", "true")
 		t.Setenv("DASHBOARD_TOKEN_BACKFILL_START", "")
 		now := time.Now().In(dashboardTokenBackfillTimezone)
 		t.Setenv("DASHBOARD_TOKEN_BACKFILL_WINDOW", now.Add(-time.Hour).Format("15:04")+"-"+now.Add(time.Hour).Format("15:04"))
@@ -218,6 +217,11 @@ func runReconciliationDatabaseQA(t *testing.T, dsn, logDSN string) {
 		require.NoError(t, err)
 		require.False(t, created)
 		require.Equal(t, task.TaskID, duplicate.TaskID)
+		runSystemTaskClaimPass("dbqa-gateway")
+		waiting, err := model.GetSystemTaskByTaskID(task.TaskID)
+		require.NoError(t, err)
+		require.Equal(t, model.SystemTaskStatusPending, waiting.Status)
+		require.Empty(t, waiting.LockedBy)
 
 		const runner = "dbqa-history-worker"
 		claimed, acquired, err := model.ClaimSystemTask(task.ID, task.Type, runner, systemTaskLockUntil())

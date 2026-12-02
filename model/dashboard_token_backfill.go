@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"math"
-	"os"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -77,8 +76,29 @@ func quotaDataReport(startTime, endTime int64, filters ...clause.Expression) (*g
 	// branches before the union, including user- and model-specific filters.
 	conditions := clause.And(filters...)
 	query := DB.Table("quota_data").Where("quota_data.created_at >= ? AND quota_data.created_at <= ?", startTime, endTime).Where(conditions)
-	if os.Getenv("DASHBOARD_TOKEN_BACKFILL_START") == "" && !common.GetEnvOrDefaultBool("HISTORY_RECALC_DEDICATED", false) {
+	// The hour marker is indexed by time. Keep ordinary reports on the direct
+	// aggregate query when there are no repairs to apply, without relying on
+	// which process ran the repair or how the gateway was configured.
+	var history struct{ Rebuilt, Corrected bool }
+	if err := DB.Raw(`SELECT
+		EXISTS (SELECT 1 FROM dashboard_rebuilt_quota_hours WHERE created_at >= ? AND created_at <= ?) AS rebuilt,
+		EXISTS (SELECT 1 FROM dashboard_token_corrections) AS corrected`, startTime, endTime).Scan(&history).Error; err != nil {
+		query.AddError(err)
 		return query, quotaReportSums
+	}
+	if !history.Rebuilt && !history.Corrected {
+		return query, quotaReportSums
+	}
+	const correctedTokens = "coalesce(correction.corrected_tokens, " + quotaNormalizedTokens + ")"
+	const correctedLegacyCount = "CASE WHEN correction.bucket_id IS NULL THEN " + quotaLegacyCount + " ELSE coalesce(correction.legacy_count, quota_data.count) END"
+	query = query.Joins(`LEFT JOIN dashboard_token_corrections AS correction
+		ON correction.bucket_id = quota_data.id
+		AND correction.source_count = quota_data.count
+		AND correction.source_quota = quota_data.quota
+		AND correction.source_tokens = quota_data.token_used`)
+	if !history.Rebuilt {
+		return query, "sum(" + correctedTokens + ") as token_used, min(case when (" + correctedLegacyCount +
+			") = 0 then 1 else 0 end) as token_usage_version, sum(" + correctedLegacyCount + ") as legacy_count"
 	}
 	validHours := DB.Table("dashboard_rebuilt_quota_hours AS rebuilt_hour").Select("rebuilt_hour.created_at").
 		Joins("LEFT JOIN quota_data AS source ON source.created_at = rebuilt_hour.created_at").
@@ -88,14 +108,7 @@ func quotaDataReport(startTime, endTime int64, filters ...clause.Expression) (*g
 			AND coalesce(sum(source.quota), 0) = rebuilt_hour.source_quota AND coalesce(sum(source.token_used), 0) = rebuilt_hour.source_tokens`)
 	original := query.Select(`quota_data.user_id, quota_data.username, quota_data.model_name, quota_data.created_at,
 		quota_data.use_group, quota_data.token_id, quota_data.channel_id, quota_data.node_name, quota_data.count,
-		quota_data.quota, coalesce(correction.corrected_tokens, `+quotaNormalizedTokens+`) AS token_used,
-		CASE WHEN correction.bucket_id IS NULL THEN `+quotaLegacyCount+`
-			ELSE coalesce(correction.legacy_count, quota_data.count) END AS legacy_count`).
-		Joins(`LEFT JOIN dashboard_token_corrections AS correction
-		ON correction.bucket_id = quota_data.id
-		AND correction.source_count = quota_data.count
-		AND correction.source_quota = quota_data.quota
-			AND correction.source_tokens = quota_data.token_used`).
+		quota_data.quota, `+correctedTokens+` AS token_used, `+correctedLegacyCount+` AS legacy_count`).
 		Where("quota_data.created_at NOT IN (?)", validHours)
 	rebuilt := DB.Table("dashboard_rebuilt_quota_data AS quota_data").
 		Select("user_id, username, model_name, created_at, use_group, token_id, channel_id, '' AS node_name, count, quota, token_used, coalesce(legacy_count, count) AS legacy_count").
