@@ -192,10 +192,6 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		logContent = append(logContent, common.NewMessage("Image count {{count}}", map[string]any{"count": imageN}))
 	}
 
-	if billingErr := service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent); billingErr != nil {
-
-		return service.BillingSettlementError(c)
-
-	}
+	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
 	return nil
 }

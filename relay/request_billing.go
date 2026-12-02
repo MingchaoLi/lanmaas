@@ -84,17 +84,3 @@ func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, api
 	service.ChargeViolationFeeIfNeeded(c, info, apiErr)
 	return apiErr
 }
-
-// settleInterruptedClaudeStream preserves the existing partial-output policy
-// across client protocol conversions. The Claude adaptor returns usage only
-// after useful text/tool output; confirmed zero-output errors return nil.
-func settleInterruptedClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, usage any) *types.NewAPIError {
-	partial, ok := usage.(*dto.Usage)
-	if !ok || partial == nil || !info.IsStream || !c.Writer.Written() || info.GetFinalRequestRelayFormat() != types.RelayFormatClaude {
-		return nil
-	}
-	if err := service.PostTextConsumeQuota(c, info, partial, nil); err != nil {
-		return service.BillingSettlementError(c)
-	}
-	return nil
-}

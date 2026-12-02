@@ -88,8 +88,6 @@ func EmbeddingHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}
-	if billingErr := service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil); billingErr != nil {
-		return service.BillingSettlementError(c)
-	}
+	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	return nil
 }

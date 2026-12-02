@@ -28,89 +28,68 @@ import (
 // BillingSession 封装单次请求的预扣费/结算/退款生命周期。
 // 实现 relaycommon.BillingSettler 接口。
 type BillingSession struct {
-	relayInfo                 *relaycommon.RelayInfo
-	funding                   FundingSource
-	preConsumedQuota          int  // 实际预扣额度（信任用户可能为 0）
-	tokenConsumed             int  // 令牌额度实际扣减量
-	extraReserved             int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
-	trusted                   bool // 是否命中信任额度旁路
-	fundingSettled            bool // 资金、令牌及结算回执已在同一事务提交
-	settled                   bool // Settle 全部完成（资金 + 令牌）
-	refunded                  bool // Refund 已调用
-	textConsumptionInProgress bool
-	textConsumptionRecorded   bool
-	settlementQuota           int
-	settlementID              string
-	lang                      string // 请求声明的语言，为空表示未声明
-	mu                        sync.Mutex
+	relayInfo        *relaycommon.RelayInfo
+	funding          FundingSource
+	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
+	tokenConsumed    int    // 令牌额度实际扣减量
+	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+	trusted          bool   // 是否命中信任额度旁路
+	fundingSettled   bool   // funding.Settle 已成功，资金来源已提交
+	settled          bool   // Settle 全部完成（资金 + 令牌）
+	refunded         bool   // Refund 已调用
+	lang             string // 请求声明的语言，为空表示未声明
+	mu               sync.Mutex
 }
 
-// Settle atomically reconciles reserved funding and token quota in the main
-// database. A durable receipt resolves lost commit acknowledgement without
-// replaying a debit or refunding an already completed settlement.
+// Settle 根据实际消耗额度进行结算。
+// 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
+// 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.settled {
-		if actualQuota != s.settlementQuota {
-			return errors.New("cannot change a completed billing amount")
-		}
 		return nil
-	}
-	if s.refunded {
-		return errors.New("cannot settle a refunded billing session")
-	}
-	if s.fundingSettled && actualQuota != s.settlementQuota {
-		return errors.New("cannot change billing amount after funding settlement")
 	}
 	delta := actualQuota - s.preConsumedQuota
 	if delta == 0 {
-		s.settlementQuota = actualQuota
 		s.settled = true
 		return nil
 	}
-	switch s.funding.(type) {
-	case *WalletFunding, *SubscriptionFunding:
-	default:
-		return errors.New("unsupported atomic billing funding source")
+	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
+	if !s.fundingSettled {
+		if err := s.funding.Settle(delta); err != nil {
+			return err
+		}
+		s.fundingSettled = true
 	}
-	if s.settlementID == "" {
-		s.settlementID = common.GetUUID()
+	// 2) 调整令牌额度
+	var tokenErr error
+	if !s.relayInfo.IsPlayground {
+		if delta > 0 {
+			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
+		} else {
+			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
+		}
+		if tokenErr != nil {
+			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
+			common.SysLog(common.LogText("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
+				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
+		}
 	}
-	params := s.settlementParams(actualQuota, delta)
-	if err := model.SettleReservedBillingQuota(params); err != nil {
-		return err
-	}
-	s.fundingSettled = true
-	s.settlementQuota = actualQuota
+	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
 	if s.funding.Source() == BillingSourceSubscription {
 		s.relayInfo.SubscriptionPostDelta += int64(delta)
 	}
-
 	s.settled = true
-	return nil
+	return tokenErr
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
 func (s *BillingSession) Refund(c *gin.Context) {
 	s.mu.Lock()
-	if s.settled || s.refunded || s.textConsumptionInProgress || !s.needsRefundLocked() {
+	if s.settled || s.refunded || !s.needsRefundLocked() {
 		s.mu.Unlock()
 		return
-	}
-	if s.settlementID != "" {
-		receipt, err := model.ResolveBillingSettlement(s.settlementParams(s.settlementQuota, 0))
-		if err != nil {
-			s.mu.Unlock()
-			logger.LogError(c, common.LogText("billing refund deferred: settlement outcome could not be confirmed"))
-			return
-		}
-		if receipt != nil {
-			s.fundingSettled, s.settled = true, true
-			s.settlementQuota = receipt.ActualQuota
-			s.mu.Unlock()
-			return
-		}
 	}
 	s.refunded = true
 	s.mu.Unlock()
@@ -353,11 +332,8 @@ func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	// 检查令牌是否充足
 	tokenTrusted := s.relayInfo.TokenUnlimited
 	if !tokenTrusted {
-		token, err := model.GetTokenById(s.relayInfo.TokenId)
-		if err != nil {
-			return false
-		}
-		tokenTrusted = float64(token.RemainQuota) > trustQuota
+		tokenQuota := c.GetInt("token_quota")
+		tokenTrusted = float64(tokenQuota) > trustQuota
 	}
 	if !tokenTrusted {
 		return false
@@ -365,8 +341,7 @@ func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 
 	switch s.funding.Source() {
 	case BillingSourceWallet:
-		quota, err := model.GetUserQuota(s.relayInfo.UserId, true)
-		return err == nil && float64(quota) > trustQuota
+		return float64(s.relayInfo.UserQuota) > trustQuota
 	case BillingSourceSubscription:
 		// 订阅不能启用信任旁路。原因：
 		// 1. PreConsumeUserSubscription 要求 amount>0 来创建预扣记录并锁定订阅
@@ -406,10 +381,6 @@ func (s *BillingSession) syncRelayInfo() {
 func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preConsumedQuota int) (*BillingSession, *types.NewAPIError) {
 	if relayInfo == nil {
 		return nil, types.NewError(fmt.Errorf("relayInfo is nil"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
-	}
-
-	if common.BatchUpdateEnabled {
-		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgQuotaSynchronousRequired)), types.ErrorCode("billing_batch_unsupported"), types.ErrOptionWithStatusCode(http.StatusServiceUnavailable), types.ErrOptionWithSkipRetry())
 	}
 
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
@@ -509,36 +480,4 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		}
 		return session, nil
 	}
-}
-
-// BeginTextConsumption guards the accounting records around Settle as well as
-// the funding operation itself. Replayed completion callbacks cannot add logs
-// or request counts, and a completion after refund cannot reopen the charge.
-func (s *BillingSession) BeginTextConsumption() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.refunded || s.textConsumptionRecorded || s.textConsumptionInProgress {
-		return false
-	}
-	s.textConsumptionInProgress = true
-	return true
-}
-
-// FinishTextConsumption releases callback ownership on every return path.
-// Only successfully committed accounting prevents subsequent callbacks.
-func (s *BillingSession) FinishTextConsumption(recorded bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.textConsumptionInProgress = false
-	if recorded {
-		s.textConsumptionRecorded = true
-	}
-}
-
-func (s *BillingSession) settlementParams(actualQuota, delta int) model.BillingSettlementParams {
-	subscriptionID := 0
-	if sub, ok := s.funding.(*SubscriptionFunding); ok {
-		subscriptionID = sub.subscriptionId
-	}
-	return model.BillingSettlementParams{Id: s.settlementID, RequestId: s.relayInfo.RequestId, UserId: s.relayInfo.UserId, TokenId: s.relayInfo.TokenId, TokenKey: s.relayInfo.TokenKey, SubscriptionId: subscriptionID, ActualQuota: actualQuota, Delta: delta, Playground: s.relayInfo.IsPlayground}
 }

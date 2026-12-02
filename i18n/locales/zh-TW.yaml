@@ -92,5 +92,3 @@ channel.upstream_update_failed_channels: "失敗管道 ID（顯示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 
 quota.settlement_failed: "計費結算失敗，請聯絡管理員"
-
-quota.synchronous_required: "計費需要同步更新額度，請聯絡管理員"

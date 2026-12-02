@@ -453,10 +453,10 @@ func TestQuotaDataUpgradeRollbackDatabaseMatrix(t *testing.T) {
 				require.NoError(t, closeErr)
 				require.NoError(t, sqlDB.Close())
 			})
-			for _, table := range []any{&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &BillingSettlementReceipt{}} {
+			for _, table := range []any{&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}} {
 				require.NoError(t, db.Migrator().DropTable(table))
 			}
-			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}, &BillingSettlementReceipt{}))
+			require.NoError(t, db.AutoMigrate(&QuotaData{}, &QuotaDataArchive{}, &QuotaDataBatchReceipt{}, &QuotaDataWriterLock{}))
 			versionSQL := "SELECT version()"
 			if dialect == "sqlite" {
 				versionSQL = "SELECT sqlite_version()"

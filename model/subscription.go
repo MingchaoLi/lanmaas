@@ -1422,15 +1422,7 @@ func RefundSubscriptionPreConsume(requestId string) error {
 			record.Status = "refunded"
 			return tx.Save(&record).Error
 		}
-		// The quota reversal and idempotency marker must commit together. A
-		// second DB transaction here can deadlock single-connection SQLite
-		// and can refund twice when saving the marker fails after quota commits.
-		var sub UserSubscription
-		if err := lockForUpdate(tx).Where("id = ?", record.UserSubscriptionId).First(&sub).Error; err != nil {
-			return err
-		}
-		sub.AmountUsed = max(sub.AmountUsed-record.PreConsumed, 0)
-		if err := tx.Save(&sub).Error; err != nil {
+		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
 			return err
 		}
 		record.Status = "refunded"

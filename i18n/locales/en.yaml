@@ -91,5 +91,3 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 quota.settlement_failed: "Billing settlement failed; please contact the administrator"
-
-quota.synchronous_required: "Billing requires synchronous quota updates; contact the administrator"

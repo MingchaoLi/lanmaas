@@ -189,9 +189,6 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 }
 
 func InitDB() (err error) {
-	if common.BatchUpdateEnabled || os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
-		return errors.New("atomic billing requires synchronous quota writes; BATCH_UPDATE_ENABLED must be false")
-	}
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
 		common.SetMainDatabaseType(dbType)
@@ -494,7 +491,6 @@ func migrateDB() error {
 		&QuotaDataWriterLock{},
 		&QuotaDataBatchReceipt{},
 		&QuotaDataArchive{},
-		&BillingSettlementReceipt{},
 		&Task{},
 		&TaskPlugin{},
 		&Model{},

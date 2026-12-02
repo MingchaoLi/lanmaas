@@ -104,9 +104,7 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 	info.SetBillableToolCount(dto.BuildInToolWebSearchPreview, 1)
 
 	usage := &dto.Usage{}
-	if billingErr := service.PostTextConsumeQuota(c, info, usage, nil); billingErr != nil {
-		return service.BillingSettlementError(c)
-	}
+	service.PostTextConsumeQuota(c, info, usage, nil)
 	return nil
 }
 

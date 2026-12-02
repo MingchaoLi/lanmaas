@@ -388,7 +388,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if incoming.err != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, incoming.err)
 				state.closeCode, state.closeReason = websocket.CloseInternalServerErr, "upstream connection closed"
-				return ConsumeResponsesQuota(c, info, accumulator.Finish())
+				ConsumeResponsesQuota(c, info, accumulator.Finish())
+				return nil
 			}
 			info.SetFirstResponseTime()
 			var event struct {
@@ -441,7 +442,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						if ambiguous {
 							state.closeCode = websocket.CloseInternalServerErr
 						}
-						return ConsumeResponsesQuota(c, info, accumulator.Finish())
+						ConsumeResponsesQuota(c, info, accumulator.Finish())
+						return nil
 					}
 					if rejection.Error == nil {
 						// An error frame without an error object still describes the
@@ -473,7 +475,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = &incoming
-				return ConsumeResponsesQuota(c, info, accumulator.Finish())
+				ConsumeResponsesQuota(c, info, accumulator.Finish())
+				return nil
 			}
 			if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 				s.shutdown(websocket.CloseInternalServerErr, "")
@@ -501,10 +504,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		case <-idle.C:
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, context.DeadlineExceeded)
 			state.closeCode, state.closeReason = websocket.CloseInternalServerErr, "upstream response timed out"
-			return ConsumeResponsesQuota(c, info, accumulator.Finish())
+			ConsumeResponsesQuota(c, info, accumulator.Finish())
+			return nil
 		case <-s.ctx.Done():
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, s.ctx.Err())
-			return ConsumeResponsesQuota(c, info, accumulator.Finish())
+			ConsumeResponsesQuota(c, info, accumulator.Finish())
+			return nil
 		}
 	}
 }

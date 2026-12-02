@@ -305,7 +305,7 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
 	}
 }
 
-func finalizeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
 	// Claude input_tokens excludes cache reads and writes, so a fully cached
 	// prompt reports zero input; the prompt is uncounted only when the total
 	// with cache is zero as well. Zero output is uncounted only when content
@@ -334,10 +334,6 @@ func finalizeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, clau
 		claudeInfo.Usage.UsageSemantic = "anthropic"
 	}
 	relayconvert.FinalizeClaudeStreamBillingUsage(claudeInfo)
-}
-
-func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
-	finalizeClaudeStreamUsage(c, info, claudeInfo)
 
 	if info.RelayFormat == types.RelayFormatClaude {
 		//
@@ -413,16 +409,7 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		!outcome.HasErrors && (outcome.EndReason == relaycommon.StreamEndReasonDone || outcome.EndReason == relaycommon.StreamEndReasonEOF)
 	usageObservation.RecordClaudeStream(info, complete)
 	if err != nil {
-		if claudeInfo.ResponseText.Len() > 0 || claudeInfo.ToolUseCount > 0 {
-			// Preserve the existing interrupted-output usage policy, but never emit
-			// a successful terminal event after a confirmed upstream failure.
-			finalizeClaudeStreamUsage(c, info, claudeInfo)
-			return claudeInfo.Usage, err
-		}
 		return nil, err
-	}
-	if info.StreamStatus.OutcomeSnapshot().Response != relaycommon.ResponseOutcomeCompleted && claudeInfo.ResponseText.Len() == 0 && claudeInfo.ToolUseCount == 0 {
-		return nil, types.NewError(fmt.Errorf("upstream stream ended without output or a terminal event"), types.ErrorCodeEmptyResponse, types.ErrOptionWithStatusCode(http.StatusBadGateway))
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)

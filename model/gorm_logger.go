@@ -26,7 +26,6 @@ func newGormConfig(prepareStmt bool) *gorm.Config {
 	return &gorm.Config{
 		PrepareStmt: prepareStmt,
 		Logger:      newGormLogger(os.Stdout),
-		Plugins:     map[string]gorm.Plugin{"newapi:sqlite_write_scheduler": SQLiteWriteScheduler{}},
 	}
 }
 

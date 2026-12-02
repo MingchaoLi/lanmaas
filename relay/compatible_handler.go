@@ -90,9 +90,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		if containAudioTokens && containsAudioRatios {
 			service.PostAudioConsumeQuota(c, info, usage, nil)
 		} else {
-			if billingErr := service.PostTextConsumeQuota(c, info, usage, nil); billingErr != nil {
-				return service.BillingSettlementError(c)
-			}
+			service.PostTextConsumeQuota(c, info, usage, nil)
 		}
 		return nil
 	}
@@ -176,9 +174,6 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 
 	usage, newApiErr := adaptor.DoResponse(c, httpResp, info)
 	if newApiErr != nil {
-		if billingErr := settleInterruptedClaudeStream(c, info, usage); billingErr != nil {
-			return billingErr
-		}
 		// reset status code 重置状态码
 		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 		return newApiErr
@@ -190,9 +185,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	if containAudioTokens && containsAudioRatios {
 		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	} else {
-		if billingErr := service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil); billingErr != nil {
-			return service.BillingSettlementError(c)
-		}
+		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	}
 	return nil
 }

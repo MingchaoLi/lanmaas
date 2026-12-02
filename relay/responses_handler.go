@@ -89,28 +89,23 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			info.PriceData = originPriceData
 			return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry(), types.ErrOptionWithStatusCode(http.StatusBadRequest))
 		}
-		billingErr := service.PostTextConsumeQuota(c, info, usageDto, nil)
+		service.PostTextConsumeQuota(c, info, usageDto, nil)
 
 		info.OriginModelName = originModelName
 		info.PriceData = originPriceData
-		if billingErr != nil {
-			return service.BillingSettlementError(c)
-		}
 		return nil
 	}
 
-	return ConsumeResponsesQuota(c, info, usageDto)
+	ConsumeResponsesQuota(c, info, usageDto)
+	return nil
 }
 
 // ConsumeResponsesQuota applies the same settlement dispatch to HTTP and
 // WebSocket Responses usage. Compact requests keep their separate repricing.
-func ConsumeResponsesQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) *types.NewAPIError {
+func ConsumeResponsesQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
 	if strings.HasPrefix(info.OriginModelName, "gpt-4o-audio") {
 		service.PostAudioConsumeQuota(c, info, usage, nil)
-		return nil
+		return
 	}
-	if err := service.PostTextConsumeQuota(c, info, usage, nil); err != nil {
-		return service.BillingSettlementError(c)
-	}
-	return nil
+	service.PostTextConsumeQuota(c, info, usage, nil)
 }

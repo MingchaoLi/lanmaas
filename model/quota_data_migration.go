@@ -26,7 +26,7 @@ func CheckQuotaDataReady() error {
 			return fmt.Errorf("dashboard migration is not ready: %s", field)
 		}
 	}
-	for _, table := range []any{&QuotaDataWriterLock{}, &QuotaDataBatchReceipt{}, &BillingSettlementReceipt{}} {
+	for _, table := range []any{&QuotaDataWriterLock{}, &QuotaDataBatchReceipt{}} {
 		if !DB.Migrator().HasTable(table) {
 			return fmt.Errorf("dashboard migration is not ready: missing %T", table)
 		}

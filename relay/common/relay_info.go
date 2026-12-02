@@ -82,18 +82,17 @@ type TokenCountMeta struct {
 }
 
 type RelayInfo struct {
-	textConsumptionStarted atomic.Bool
-	violationFeeStarted    atomic.Bool
-	TokenId                int
-	TokenKey               string
-	TokenGroup             string
-	UserId                 int
-	UsingGroup             string // 使用的分组，当auto跨分组重试时，会变动
-	UserGroup              string // 用户所在分组
-	TokenUnlimited         bool
-	StartTime              time.Time
-	FirstResponseTime      time.Time
-	isFirstResponse        bool
+	violationFeeStarted atomic.Bool
+	TokenId             int
+	TokenKey            string
+	TokenGroup          string
+	UserId              int
+	UsingGroup          string // 使用的分组，当auto跨分组重试时，会变动
+	UserGroup           string // 用户所在分组
+	TokenUnlimited      bool
+	StartTime           time.Time
+	FirstResponseTime   time.Time
+	isFirstResponse     bool
 	//SendLastReasoningResponse bool
 	IsStream                   bool
 	IsGeminiBatchEmbedding     bool
@@ -1292,29 +1291,8 @@ func RemoveGeminiDisabledFields(jsonData []byte) ([]byte, error) {
 	return jsonDataAfter, nil
 }
 
-// BeginTextConsumption owns the request's one consume-log/count operation.
-// BillingSession additionally refuses a late completion after refund.
-func (info *RelayInfo) BeginTextConsumption() bool {
-	if owner, ok := info.Billing.(interface{ BeginTextConsumption() bool }); ok {
-		return owner.BeginTextConsumption()
-	}
-	return info.textConsumptionStarted.CompareAndSwap(false, true)
-}
-
 // BeginViolationFeeCharge prevents repeated failure finalization from applying
 // the provider-specific surcharge more than once to this request.
 func (info *RelayInfo) BeginViolationFeeCharge() bool {
 	return info.violationFeeStarted.CompareAndSwap(false, true)
-}
-
-// FinishTextConsumption permits recovery when settlement failed before the
-// consume record was committed. BillingSession separately tracks funding.
-func (info *RelayInfo) FinishTextConsumption(recorded bool) {
-	if owner, ok := info.Billing.(interface{ FinishTextConsumption(bool) }); ok {
-		owner.FinishTextConsumption(recorded)
-		return
-	}
-	if !recorded {
-		info.textConsumptionStarted.Store(false)
-	}
 }

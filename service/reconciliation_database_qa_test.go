@@ -91,6 +91,7 @@ func runReconciliationDatabaseQA(t *testing.T, dsn, logDSN string) {
 	require.NoError(t, os.Setenv("LOG_SQL_DSN", logDSN))
 
 	t.Run("automatic migration and repeated startup", func(t *testing.T) {
+		t.Setenv("BATCH_UPDATE_ENABLED", "true")
 		require.NoError(t, model.InitDB())
 		require.NoError(t, model.InitLogDB())
 		var version string

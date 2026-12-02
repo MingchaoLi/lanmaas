@@ -122,10 +122,6 @@ func DeepSeekToolsHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIErr
 		return nil
 	}
 
-	if billingErr := service.PostTextConsumeQuota(c, info, &dto.Usage{}, nil); billingErr != nil {
-
-		return service.BillingSettlementError(c)
-
-	}
+	service.PostTextConsumeQuota(c, info, &dto.Usage{}, nil)
 	return nil
 }

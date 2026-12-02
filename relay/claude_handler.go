@@ -81,11 +81,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return newApiErr
 		}
 
-		if billingErr := service.PostTextConsumeQuota(c, info, usage, nil); billingErr != nil {
-
-			return service.BillingSettlementError(c)
-
-		}
+		service.PostTextConsumeQuota(c, info, usage, nil)
 		return nil
 	}
 
@@ -152,18 +148,11 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
 	if newAPIError != nil {
-		if billingErr := settleInterruptedClaudeStream(c, info, usage); billingErr != nil {
-			return billingErr
-		}
 		// reset status code 重置状态码
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}
 
-	if billingErr := service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil); billingErr != nil {
-
-		return service.BillingSettlementError(c)
-
-	}
+	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	return nil
 }
