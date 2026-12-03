@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import {
   dotColorMap,
+  StatusBadge,
   textColorMap,
   type StatusVariant,
 } from '@/components/status-badge'
@@ -172,6 +173,7 @@ export function StreamTpsCell(props: StreamTpsCellProps) {
   const { t } = useTranslation()
   const showStreamError =
     props.isStream && props.streamStatus && props.streamStatus.status !== 'ok'
+  const clientDisconnected = props.streamStatus?.end_reason === 'client_gone'
   const tpsLabel =
     props.tokensPerSecond != null
       ? `${Math.round(props.tokensPerSecond)} t/s`
@@ -191,7 +193,7 @@ export function StreamTpsCell(props: StreamTpsCellProps) {
     >
       <span
         className={cn(
-          'inline-flex items-center gap-1 font-medium',
+          'inline-flex flex-wrap items-center gap-1 font-medium',
           props.isStream ? 'text-info' : 'text-muted-foreground'
         )}
       >
@@ -199,14 +201,20 @@ export function StreamTpsCell(props: StreamTpsCellProps) {
         {showStreamError && (
           <TooltipProvider>
             <Tooltip>
-              <TooltipTrigger
-                render={<CircleAlert className='text-destructive size-3' />}
-              />
+              <TooltipTrigger type='button'>
+                <StatusBadge
+                  label={
+                    clientDisconnected
+                      ? t('Client disconnected')
+                      : t('Stream error')
+                  }
+                  icon={CircleAlert}
+                  variant={clientDisconnected ? 'warning' : 'danger'}
+                  copyable={false}
+                />
+              </TooltipTrigger>
               <TooltipContent>
                 <div className='space-y-0.5 text-xs'>
-                  <p>
-                    {t('Stream Status')}: {t('Error')}
-                  </p>
                   <p>{props.streamStatus?.end_reason || 'unknown'}</p>
                   {(props.streamStatus?.error_count ?? 0) > 0 && (
                     <p>

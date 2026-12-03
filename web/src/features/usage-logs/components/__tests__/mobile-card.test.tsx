@@ -22,7 +22,7 @@ import {
   useReactTable,
   type VisibilityState,
 } from '@tanstack/react-table'
-import { render, screen, within, waitFor } from '@testing-library/react'
+import { act, render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 
@@ -259,6 +259,36 @@ it.each([false, true])(
     if (streaming) {
       expect(within(row as HTMLElement).getByText('First token')).toBeVisible()
     }
+  }
+)
+
+it.each([
+  ['client_gone', 'Client disconnected'],
+  ['timeout', 'Stream error'],
+])(
+  'shows the stream interruption in the consumption list for %s',
+  async (reason, label) => {
+    const user = userEvent.setup()
+    renderLogs({
+      logs: [
+        {
+          ...log,
+          is_stream: true,
+          other: JSON.stringify({
+            stream_status: { status: 'error', end_reason: reason },
+          }),
+        },
+      ],
+    })
+
+    expect(screen.getByText('Consume')).toBeVisible()
+    const indicator = screen.getByRole('button', { name: label })
+    expect(indicator).toBeVisible()
+    act(() => screen.getByRole('button', { name: /^Time:/ }).focus())
+    await user.tab()
+    expect(indicator).toHaveFocus()
+    await user.hover(indicator)
+    expect(await screen.findByText(reason)).toBeVisible()
   }
 )
 
