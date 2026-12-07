@@ -10,6 +10,7 @@ import (
 )
 
 const historyRebuildTaskType = "history_rebuild"
+const historyRebuildRetryDelay = time.Minute
 
 type historyRebuildPayload struct {
 	ReconciliationTokenBackfillRequest
@@ -20,6 +21,7 @@ type historyRebuildProgress struct {
 	Completed      bool                                `json:"completed"`
 	Phase          string                              `json:"phase"`
 	PauseReason    string                              `json:"pause_reason,omitempty"`
+	LogHighWater   int64                               `json:"log_high_water,omitempty"`
 	Dashboard      dashboardTokenRebuildProgress       `json:"dashboard"`
 	Reconciliation reconciliationTokenBackfillProgress `json:"reconciliation"`
 }
@@ -56,6 +58,12 @@ func StartHistoryRebuild(ctx context.Context, request ReconciliationTokenBackfil
 }
 
 func (h historyRebuildHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	h.runWithLoadGuard(ctx, task, runnerID, func(ctx context.Context) (func(context.Context) string, string) {
+		return dashboardTokenBackfillLoadGuard(ctx, h.dashboard.loadPolicy())
+	})
+}
+
+func (h historyRebuildHandler) runWithLoadGuard(ctx context.Context, task *model.SystemTask, runnerID string, loadGuard func(context.Context) (func(context.Context) string, string)) {
 	var payload historyRebuildPayload
 	if err := task.DecodePayload(&payload); err != nil {
 		failSystemTask(task, runnerID, err)
@@ -80,29 +88,53 @@ func (h historyRebuildHandler) Run(ctx context.Context, task *model.SystemTask, 
 		Dashboard:      dashboardTokenRebuildProgress{NextStartTimestamp: start.Unix()},
 		Reconciliation: reconciliationTokenBackfillProgress{NextStartDate: start.Format(time.DateOnly)},
 	}
-	guard, reason := dashboardTokenBackfillLoadGuard(ctx, h.dashboard.loadPolicy())
-	progress.Dashboard.PauseReason = reason
-	if guard != nil {
-		source, err := newDashboardRebuildPayload(ctx, payload.Dashboard)
-		if err != nil {
-			failSystemTask(task, runnerID, err)
-			return
-		}
-		progress.Dashboard, err = rebuildDashboardHistory(ctx, task.TaskID, runnerID, source, guard, func(stage dashboardTokenRebuildProgress) error {
-			progress.Dashboard = stage
-			return model.UpdateSystemTaskState(task.TaskID, runnerID, progress)
-		})
-		if err != nil {
-			failSystemTask(task, runnerID, err)
-			return
-		}
-		if progress.Dashboard.PauseReason == "" {
-			progress.Phase = "reconciliation"
-			if err := model.UpdateSystemTaskState(task.TaskID, runnerID, progress); err != nil {
+	if err := task.DecodeState(&progress); err != nil {
+		failSystemTask(task, runnerID, err)
+		return
+	}
+	hour := progress.Dashboard.NextStartTimestamp
+	if hour < start.Unix() || hour > end.Unix() || hour%int64(time.Hour/time.Second) != 0 ||
+		(progress.Phase != "dashboard" && progress.Phase != "reconciliation") ||
+		(progress.Phase == "reconciliation" && hour != end.Unix()) ||
+		(progress.LogHighWater <= 0 && hour != start.Unix()) {
+		failSystemTask(task, runnerID, errors.New("invalid history rebuild checkpoint"))
+		return
+	}
+	progress.PauseReason = ""
+	progress.Dashboard.PauseReason = ""
+	progress.Reconciliation.PauseReason = ""
+	guard, reason := loadGuard(ctx)
+	progress.PauseReason = reason
+	if guard != nil && progress.PauseReason == "" {
+		source := dashboardTokenRebuildPayload{DashboardTokenRebuildRequest: payload.Dashboard, LogHighWater: progress.LogHighWater}
+		if source.LogHighWater == 0 {
+			source, err = newDashboardRebuildPayload(ctx, payload.Dashboard)
+			if err != nil {
 				failSystemTask(task, runnerID, err)
 				return
 			}
-			progress.Reconciliation, err = rebuildReconciliationHistory(ctx, start, end, source.LogHighWater, guard, func(stage reconciliationTokenBackfillProgress) error {
+			progress.LogHighWater = source.LogHighWater
+		}
+		if progress.Phase == "dashboard" {
+			progress.Dashboard, err = rebuildDashboardHistory(ctx, task.TaskID, runnerID, source, progress.Dashboard, guard, func(stage dashboardTokenRebuildProgress) error {
+				progress.Dashboard = stage
+				return model.UpdateSystemTaskState(task.TaskID, runnerID, progress)
+			})
+			if err != nil {
+				failSystemTask(task, runnerID, err)
+				return
+			}
+			progress.PauseReason = progress.Dashboard.PauseReason
+			if progress.PauseReason == "" {
+				progress.Phase = "reconciliation"
+				if err := model.UpdateSystemTaskState(task.TaskID, runnerID, progress); err != nil {
+					failSystemTask(task, runnerID, err)
+					return
+				}
+			}
+		}
+		if progress.Phase == "reconciliation" {
+			progress.Reconciliation, err = rebuildReconciliationHistory(ctx, start, end, source.LogHighWater, progress.Reconciliation, guard, func(stage reconciliationTokenBackfillProgress) error {
 				progress.Reconciliation = stage
 				return model.UpdateSystemTaskState(task.TaskID, runnerID, progress)
 			})
@@ -110,19 +142,19 @@ func (h historyRebuildHandler) Run(ctx context.Context, task *model.SystemTask, 
 				failSystemTask(task, runnerID, err)
 				return
 			}
+			progress.PauseReason = progress.Reconciliation.PauseReason
 		}
 	}
-	progress.PauseReason = progress.Dashboard.PauseReason
-	if progress.Phase == "reconciliation" {
-		progress.PauseReason = progress.Reconciliation.PauseReason
+	if progress.PauseReason != "" {
+		if err := model.RequeueSystemTask(task.TaskID, runnerID, progress); err != nil {
+			logSystemTaskLockError(ctx, task, err)
+		}
+		return
 	}
 	progress.Completed = progress.Dashboard.Completed && progress.Reconciliation.Completed
 	status, message := model.SystemTaskStatusSucceeded, ""
 	if !progress.Completed {
 		status, message = model.SystemTaskStatusFailed, "Some historical hours or dates could not be rebuilt."
-		if progress.PauseReason != "" {
-			message = "History rebuild paused. See the recorded progress for both reports."
-		}
 	} else {
 		progress.Phase = "completed"
 	}

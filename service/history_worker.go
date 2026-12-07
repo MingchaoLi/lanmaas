@@ -10,7 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-// RunHistoryWorker serves no HTTP traffic and processes rebuild tasks serially.
+// RunHistoryWorker processes rebuild tasks serially.
 // The regular master still owns migration and lease cleanup.
 func RunHistoryWorker(ctx context.Context) {
 	const pollInterval = 5 * time.Second
@@ -36,8 +36,12 @@ func RunHistoryWorker(ctx context.Context) {
 				if task == nil || ctx.Err() != nil {
 					continue
 				}
-				if handler.Type() == historyRebuildTaskType && !dashboard.loadPolicy().allows(time.Now()) {
-					continue
+				if handler.Type() == historyRebuildTaskType {
+					now := time.Now()
+					if !dashboard.loadPolicy().allows(now) ||
+						task.State != "" && task.UpdatedAt > now.Add(-historyRebuildRetryDelay).Unix() {
+						continue
+					}
 				}
 				task, claimed, err = model.ClaimSystemTask(task.ID, handler.Type(), runnerID, systemTaskLockUntil())
 				if err != nil {

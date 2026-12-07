@@ -6,6 +6,7 @@ import json
 import re
 import select
 import socket
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -20,6 +21,7 @@ CASES = {
     "bailian-429": ("chat", False),
     "bailian-504": ("claude", False),
     "claude-bad-sse": ("claude", True),
+    "claude-non-sse": ("claude", True),
     "invalid-usage": ("chat", False),
     "oversized-code": ("chat", False),
     "client-cancel": ("chat", True),
@@ -186,8 +188,15 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             }, proxy_id)
             return
         if case == "claude-bad-sse":
+            if self.server.claude_bad_sse_delay:
+                time.sleep(self.server.claude_bad_sse_delay)
             malformed = frame({"type": "message_start", "request_id": upstream_id, "message": "Synthetic malformed message"}, "message_start")
             self.send_body(HTTPStatus.OK, malformed, "text/event-stream", proxy_id)
+            return
+        if case == "claude-non-sse":
+            payload = {"request_id": upstream_id, "message": "Synthetic JSON instead of SSE", "fixture_padding": ""}
+            payload["fixture_padding"] = "." * (356 - len(json_bytes(payload)))
+            self.send_body(HTTPStatus.OK, json_bytes(payload), "application/json", proxy_id)
             return
         if case in {"chat-stream", "client-cancel"}:
             prefix, suffix = chat_frames(model, upstream_id, response_id)
@@ -234,13 +243,17 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=19081, help="listen port (default: 19081, 0 chooses a free port)")
     parser.add_argument("--cancel-wait", type=float, default=4.0, help="seconds the cancel case waits before finishing")
+    parser.add_argument("--claude-bad-sse-delay", type=float, default=0.0, help="seconds before sending the malformed Claude SSE frame")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be in [0, 65535]")
     if not 0.1 <= args.cancel_wait <= 30:
         parser.error("--cancel-wait must be in [0.1, 30]")
+    if not 0 <= args.claude_bad_sse_delay <= 90:
+        parser.error("--claude-bad-sse-delay must be in [0, 90]")
     with ThreadingHTTPServer((args.host, args.port), UpstreamHandler) as server:
         server.cancel_wait = args.cancel_wait
+        server.claude_bad_sse_delay = args.claude_bad_sse_delay
         host, port = server.server_address
         print(f"Mock upstream listening on http://{host}:{port}", flush=True)
         try:

@@ -153,7 +153,8 @@ python3 verify.py --base-url "$NEW_GATEWAY" --mock-base-url "$MOCK_BASE_URL" \
 
 ### 启动方式
 
-- 现有网关保留原来的主从角色，继续处理每日对账归档、历史任务提交和状态查询。看板历史回算与对账 Token 补算由回算节点执行。独立节点使用同一个候选镜像，配置 `NODE_TYPE=history-worker`、唯一的 `NODE_NAME`（例如 `qa-history-worker`）和指向同一测试集群的 `SQL_DSN`、`LOG_SQL_DSN`。独立节点单副本启动，不加入服务入口，没有 HTTP 监听。启动日志出现 `history worker waiting for database readiness` 表示仍在等待数据库，每 5 秒检查一次。出现 `history worker started` 后才领取任务，按顺序执行看板小时历史任务及对账 Token 补算。用任务结果的 `locked_by` 核对任务归属。网关负责迁移和清理过期的任务执行权。
+- 现有网关保留原来的主从角色，继续处理每日对账归档、历史任务提交和状态查询。看板历史回算与对账 Token 补算由回算节点执行。独立节点使用同一个候选镜像，配置 `NODE_TYPE=history-worker`、唯一的 `NODE_NAME`（例如 `qa-history-worker`）和指向同一测试集群的 `SQL_DSN`、`LOG_SQL_DSN`。独立节点单副本启动，使用独立的部署标签，确保网关 Service 的选择器仅匹配网关 Pod。启动日志出现 `history worker waiting for database readiness` 表示仍在等待数据库，每 5 秒检查一次。出现 `history worker started` 后才领取任务，按顺序执行看板小时历史任务及对账 Token 补算。用任务结果的 `locked_by` 核对任务归属。网关负责迁移和清理过期的任务执行权。
+- 回算节点的 HTTP 监听仅提供 GET 和 HEAD `/api/status`，沿用现有 `PORT`（默认 3000）。监听启动后即返回 HTTP 200，等待数据库时也保持 200。已有的 `/api/status` 存活、就绪探针配置可直接复用。检查实际数据库就绪状态时，用 GET 确认响应中 `data.node_type` 为 `history-worker`。`data.ready=false` 表示仍在等待主库或日志库，`data.ready=true` 表示双库已就绪、可以领取任务。
 - 回算节点沿用网关现有的日切时区。使用北京时间的环境配置 `TZ=Asia/Shanghai`。对账页可直接提交统一回算。单独验收看板小时回算 API 时，将处理提交的网关配置为 `DASHBOARD_TOKEN_BACKFILL_START=2099-01-01`。需要自动补算历史看板时，在回算节点上设置实际起始日期。独立回算节点启动后仍会在允许窗口内补齐最近已归档日期的对账 Token。`DASHBOARD_TOKEN_BACKFILL_WINDOW` 默认为北京时间 `00:00-07:00`，`DASHBOARD_TOKEN_BACKFILL_MAX_LOGS_PER_SECOND` 默认是 40。测试时按隔离环境设置，发布时按线上低峰的日志速率和数据库余量定值。
 - 独立节点把扫描和聚合移出网关进程。网关和回算节点仍共享数据库侧的连接、I/O 和 CPU 预算。本版本回算进程每个数据库连接池最多 4 个连接、保留最多 2 个空闲连接。独立主库和日志库分别计算，单库模式共用一个连接池。负载保护采样日志主键的增长速率和回算进程连接池，发布验收还要检查数据库全局负载、请求错误和延迟。
 

@@ -441,6 +441,43 @@ func ReleaseSystemTaskLock(taskID string, lockedBy string) error {
 	return result.Error
 }
 
+// RequeueSystemTask saves the checkpoint without giving up the task's active key.
+func RequeueSystemTask(taskID string, lockedBy string, state any) error {
+	stateText, err := marshalSystemTaskJSON(state)
+	if err != nil {
+		return err
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var lease SystemTaskLock
+		err := lockForUpdate(tx).Where("task_id = ? AND locked_by = ?", taskID, lockedBy).Take(&lease).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrSystemTaskLockLost
+		}
+		if err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		if lease.LockedUntil < now {
+			return ErrSystemTaskLockLost
+		}
+		result := tx.Model(&SystemTask{}).
+			Where("task_id = ? AND status = ? AND locked_by = ?", taskID, SystemTaskStatusRunning, lockedBy).
+			Updates(map[string]any{
+				"status":     SystemTaskStatusPending,
+				"locked_by":  "",
+				"state":      stateText,
+				"updated_at": now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrSystemTaskLockLost
+		}
+		return tx.Delete(&lease).Error
+	})
+}
+
 func FinishSystemTask(taskID string, lockedBy string, status SystemTaskStatus, resultPayload any, errorMessage string) error {
 	resultText, err := marshalSystemTaskJSON(resultPayload)
 	if err != nil {

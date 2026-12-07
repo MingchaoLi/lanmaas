@@ -315,7 +315,7 @@ func (h *dashboardTokenBackfillHandler) runRebuild(ctx context.Context, task *mo
 	progress.PauseReason = reason
 	if guard != nil && reason == "" {
 		var err error
-		progress, err = rebuildDashboardHistory(ctx, task.TaskID, runnerID, payload, guard, func(progress dashboardTokenRebuildProgress) error {
+		progress, err = rebuildDashboardHistory(ctx, task.TaskID, runnerID, payload, progress, guard, func(progress dashboardTokenRebuildProgress) error {
 			return model.UpdateSystemTaskState(task.TaskID, runnerID, progress)
 		})
 		if err != nil {
@@ -337,8 +337,7 @@ func (h *dashboardTokenBackfillHandler) runRebuild(ctx context.Context, task *mo
 	}
 }
 
-func rebuildDashboardHistory(ctx context.Context, taskID, runnerID string, payload dashboardTokenRebuildPayload, guard func(context.Context) string, report func(dashboardTokenRebuildProgress) error) (dashboardTokenRebuildProgress, error) {
-	progress := dashboardTokenRebuildProgress{NextStartTimestamp: payload.StartTimestamp}
+func rebuildDashboardHistory(ctx context.Context, taskID, runnerID string, payload dashboardTokenRebuildPayload, progress dashboardTokenRebuildProgress, guard func(context.Context) string, report func(dashboardTokenRebuildProgress) error) (dashboardTokenRebuildProgress, error) {
 	for progress.NextStartTimestamp < payload.EndTimestamp {
 		hour := progress.NextStartTimestamp
 		hourCtx, cancel := context.WithTimeout(ctx, 90*time.Second)

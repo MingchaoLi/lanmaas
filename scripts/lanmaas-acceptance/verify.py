@@ -46,6 +46,7 @@ CASES = (
     Case("bailian-429", CHAT, status=429),
     Case("bailian-504", CLAUDE, status=504),
     Case("claude-bad-sse", CLAUDE, stream=True, status=500),
+    Case("claude-non-sse", CLAUDE, stream=True, status=502),
     Case("invalid-usage", CHAT, status=500, usage_issue="invalid_usage_fields"),
     Case("oversized-code", CHAT, status=429),
     Case("client-cancel", CHAT, stream=True, cancel=True),
@@ -292,6 +293,8 @@ def check_log(row, case, model, marker, request_id, upstream_id, proxy_id, chann
     if case.status >= 400:
         require(row.get("type") == ERROR_LOG and quota == 0, "failed relay must produce one nonbillable error log")
         require(other.get("status_code") == case.status, "error log HTTP status differed")
+        if case.name in {"claude-bad-sse", "claude-non-sse"}:
+            require(other.get("error_code") == "bad_response_body", "Claude stream format error was misclassified")
         issue = admin.get("upstream_usage_issue") or {}
         require(issue.get("code", "") == case.usage_issue, "usage-anomaly classification differed")
         if case.usage_issue:
@@ -356,6 +359,16 @@ def check_captured_anomaly(gateway, case, args, query, channel, marker, owner_to
         require(marker in (payload[stage].get("body") or ""), f"captured report is missing the original {stage} text")
     require(query["upstream_request_id"] in (payload["upstream_response"].get("body") or ""),
             "captured report is missing the upstream response body")
+    if case.name in {"claude-bad-sse", "claude-non-sse"}:
+        require(payload["upstream_response"].get("status_code") == 200 and payload["client_response"].get("status_code") == case.status,
+                "capture did not distinguish the upstream success status from the gateway error")
+    if case.name == "claude-bad-sse":
+        frame = (payload.get("upstream_anomaly_frame") or {}).get("body") or ""
+        require(json_object(frame, "offending Claude SSE frame").get("message") == "Synthetic malformed message",
+                "capture did not preserve the offending Claude message")
+    if case.name == "claude-non-sse":
+        headers = {key.lower(): value for key, value in payload["upstream_response"]["headers"].items()}
+        require(headers.get("content-length") == ["356"], "upstream did not return a 356-byte body")
     require(gateway.relay_token not in json.dumps(payload), "captured report exposes the relay token")
     if owner_token:
         try:
@@ -370,7 +383,9 @@ def run_case(gateway, case, args, channel, run_id, owner_token):
     marker = f"lanmaas-validation:{case.name}:{run_id}"
     upstream_id = f"mock-upstream-{case.name}-{run_id}"
     proxy_id = f"mock-proxy-{case.name}-{run_id}"
+    started = time.monotonic()
     request_id = gateway.invoke(case, args.model, marker)
+    elapsed = time.monotonic() - started
     row = wait_for_log(gateway, request_id, args.log_wait)
     quota = check_log(row, case, args.model, marker, request_id, upstream_id, proxy_id, channel, args.expected_quota)
     query = {"request_id": request_id, "upstream_request_id": upstream_id}
@@ -392,7 +407,7 @@ def run_case(gateway, case, args, channel, run_id, owner_token):
         require("admin_info" not in details, "request owner received administrator-only log metadata")
     notes = {"stream_end_reason": "client_gone", "usage_source": "estimated"} if case.cancel else {}
     report(case.name, "pass", http=case.status, request_id=request_id, upstream_request_id=upstream_id,
-           quota=quota, **notes)
+           elapsed_seconds=round(elapsed, 3), quota=quota, **notes)
 
 
 def check_audit(gateway, request_id):

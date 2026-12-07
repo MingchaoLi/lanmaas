@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -62,14 +64,9 @@ func main() {
 		logger.SetupLogger()
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		if err := model.InitHistoryWorkerDatabases(ctx); err != nil {
-			if ctx.Err() == nil {
-				common.FatalLog(common.LogText("failed to initialize history worker databases: %v", err))
-			}
-			return
+		if err := runHistoryWorker(ctx); err != nil && ctx.Err() == nil {
+			common.FatalLog(common.LogText("failed to start history worker: %v", err))
 		}
-		defer model.CloseDB()
-		service.RunHistoryWorker(ctx)
 		return
 	}
 
@@ -225,10 +222,7 @@ func main() {
 		BuildFS:   buildFS,
 		IndexPage: indexPage,
 	})
-	var port = os.Getenv("PORT")
-	if port == "" {
-		port = strconv.Itoa(*common.Port)
-	}
+	port := configuredHTTPPort()
 
 	srv := &http.Server{
 		Addr:    ":" + port,
@@ -283,6 +277,55 @@ func main() {
 		common.SysError(common.LogText("relay evidence drain failed: %v", err))
 	}
 	common.SysLog(common.LogText("server exited"))
+}
+
+func configuredHTTPPort() string {
+	if port := os.Getenv("PORT"); port != "" {
+		return port
+	}
+	return strconv.Itoa(*common.Port)
+}
+
+func runHistoryWorker(ctx context.Context) error {
+	var ready atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		// Deployments may use this path for both liveness and readiness.
+		// Database migration must not turn a live worker's probe into a failure.
+		body, err := common.Marshal(map[string]any{
+			"success": true,
+			"data":    map[string]any{"node_type": "history-worker", "ready": ready.Load()},
+		})
+		if err != nil {
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	})
+	listener, err := net.Listen("tcp", ":"+configuredHTTPPort())
+	if err != nil {
+		return fmt.Errorf("listen on history worker status port: %w", err)
+	}
+	statusServer := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+	defer statusServer.Close()
+	go func() {
+		if err := statusServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			common.FatalLog(common.LogText("history worker status server failed: %v", err))
+		}
+	}()
+	if err := model.InitHistoryWorkerDatabases(ctx); err != nil {
+		return fmt.Errorf("initialize history worker databases: %w", err)
+	}
+	defer model.CloseDB()
+	ready.Store(true)
+	service.RunHistoryWorker(ctx)
+	return nil
 }
 
 func InjectUmamiAnalytics() {

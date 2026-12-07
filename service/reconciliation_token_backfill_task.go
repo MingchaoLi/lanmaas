@@ -78,7 +78,7 @@ func (reconciliationTokenBackfillHandler) Run(ctx context.Context, task *model.S
 	guard, reason := dashboardTokenBackfillLoadGuard(ctx, (&dashboardTokenBackfillHandler{}).loadPolicy())
 	progress.PauseReason = reason
 	if guard != nil {
-		progress, err = rebuildReconciliationHistory(ctx, start, end, 0, guard, func(progress reconciliationTokenBackfillProgress) error {
+		progress, err = rebuildReconciliationHistory(ctx, start, end, 0, progress, guard, func(progress reconciliationTokenBackfillProgress) error {
 			return model.UpdateSystemTaskState(task.TaskID, runnerID, progress)
 		})
 		if err != nil {
@@ -98,9 +98,16 @@ func (reconciliationTokenBackfillHandler) Run(ctx context.Context, task *model.S
 	}
 }
 
-func rebuildReconciliationHistory(ctx context.Context, start, end time.Time, logHighWater int64, guard func(context.Context) string, report func(reconciliationTokenBackfillProgress) error) (reconciliationTokenBackfillProgress, error) {
-	progress := reconciliationTokenBackfillProgress{NextStartDate: start.Format(time.DateOnly)}
-	for day := start; day.Before(end); {
+func rebuildReconciliationHistory(ctx context.Context, start, end time.Time, logHighWater int64, progress reconciliationTokenBackfillProgress, guard func(context.Context) string, report func(reconciliationTokenBackfillProgress) error) (reconciliationTokenBackfillProgress, error) {
+	cursor, err := time.Parse(time.DateOnly, progress.NextStartDate)
+	if err != nil {
+		return progress, err
+	}
+	day := common.ReconciliationDateStart(cursor.Year(), cursor.Month(), cursor.Day(), start.Location())
+	if day.Before(start) || day.After(end) {
+		return progress, errors.New("reconciliation checkpoint is outside the requested date range")
+	}
+	for day.Before(end) {
 		dayCtx, cancel := context.WithTimeout(ctx, reconciliationArchiveDayTimeout)
 		result, err := model.RebuildReconciliationTokenDayThrough(dayCtx, day.Unix(), logHighWater, guard)
 		cancel()

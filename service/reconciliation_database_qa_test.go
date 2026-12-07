@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -197,56 +198,126 @@ func runReconciliationDatabaseQA(t *testing.T, dsn, logDSN string) {
 		require.False(t, runReconciliationArchiveOnce(), "backfill should become idle after reaching the earliest log")
 	})
 
-	t.Run("combined history rebuild updates both reports and preserves charges", func(t *testing.T) {
-		t.Setenv("DASHBOARD_TOKEN_BACKFILL_START", "")
-		now := time.Now().In(dashboardTokenBackfillTimezone)
-		t.Setenv("DASHBOARD_TOKEN_BACKFILL_WINDOW", now.Add(-time.Hour).Format("15:04")+"-"+now.Add(time.Hour).Format("15:04"))
+	t.Run("combined history rebuild resumes both reports and preserves charges", func(t *testing.T) {
 		require.NoError(t, model.DB.Create(&model.QuotaData{
 			UserID: 101, Username: "alice", ModelName: "model-a", CreatedAt: dayMinus3.Unix(), Count: 1, Quota: 100, TokenUsed: 40,
 		}).Error)
-		filter := dto.ReconciliationFilter{StartTimestamp: dayMinus3.Unix(), EndTimestamp: dayMinus2.Unix(), Granularity: "day"}
-		before := assertPageTotals(t, filter, 300, 20)
-		require.Len(t, before.Items, 1)
-		require.Nil(t, before.Items[0].TokenTotal)
-		date := dayMinus3.Format(time.DateOnly)
-		request := ReconciliationTokenBackfillRequest{StartDate: date, EndDate: date, SourceComplete: true}
+		filter := dto.ReconciliationFilter{StartTimestamp: dayMinus3.Unix(), EndTimestamp: yesterday.Unix(), Granularity: "day"}
+		before := assertPageTotals(t, filter, 600, 20)
+		require.Len(t, before.Items, 2)
+		for _, item := range before.Items {
+			assert.Nil(t, item.TokenTotal)
+		}
+		request := ReconciliationTokenBackfillRequest{
+			StartDate: dayMinus3.Format(time.DateOnly), EndDate: dayMinus2.Format(time.DateOnly), SourceComplete: true,
+		}
 		task, created, err := StartHistoryRebuild(t.Context(), request)
 		require.NoError(t, err)
 		require.True(t, created)
-		duplicate, created, err := StartHistoryRebuild(t.Context(), request)
-		require.NoError(t, err)
-		require.False(t, created)
-		require.Equal(t, task.TaskID, duplicate.TaskID)
 		runSystemTaskClaimPass("dbqa-gateway")
 		waiting, err := model.GetSystemTaskByTaskID(task.TaskID)
 		require.NoError(t, err)
 		require.Equal(t, model.SystemTaskStatusPending, waiting.Status)
 		require.Empty(t, waiting.LockedBy)
 
-		const runner = "dbqa-history-worker"
-		claimed, acquired, err := model.ClaimSystemTask(task.ID, task.Type, runner, systemTaskLockUntil())
+		claim := func(runner string) *model.SystemTask {
+			t.Helper()
+			claimed, acquired, err := model.ClaimSystemTask(task.ID, task.Type, runner, systemTaskLockUntil())
+			require.NoError(t, err)
+			require.True(t, acquired)
+			return claimed
+		}
+		readDeferredProgress := func() historyRebuildProgress {
+			t.Helper()
+			waiting, err := model.GetSystemTaskByTaskID(task.TaskID)
+			require.NoError(t, err)
+			require.Equal(t, model.SystemTaskStatusPending, waiting.Status)
+			assert.Empty(t, waiting.LockedBy)
+			assert.Equal(t, task.ActiveKey, waiting.ActiveKey)
+			var progress historyRebuildProgress
+			require.NoError(t, waiting.DecodeState(&progress))
+			require.Equal(t, "outside_quiet_window", progress.PauseReason)
+			return progress
+		}
+		firstHour := dayMinus3.Unix()
+		const firstRunner = "dbqa-history-first-window"
+		firstHandler := historyRebuildHandler{dashboard: &dashboardTokenBackfillHandler{}}
+		firstHandler.runWithLoadGuard(t.Context(), claim(firstRunner), firstRunner, func(context.Context) (func(context.Context) string, string) {
+			return func(ctx context.Context) string {
+				var rebuilt int64
+				require.NoError(t, model.DB.WithContext(ctx).Model(&model.DashboardRebuiltQuotaHour{}).Where("created_at = ?", firstHour).Count(&rebuilt).Error)
+				if rebuilt != 0 {
+					return "outside_quiet_window"
+				}
+				return ""
+			}, ""
+		})
+		dashboardProgress := readDeferredProgress()
+		assert.Equal(t, "dashboard", dashboardProgress.Phase)
+		assert.Equal(t, dayMinus3.Add(time.Hour).Unix(), dashboardProgress.Dashboard.NextStartTimestamp)
+		assert.Equal(t, 1, dashboardProgress.Dashboard.RebuiltHours)
+		require.Positive(t, dashboardProgress.LogHighWater)
+		assert.ErrorIs(t, model.UpdateSystemTaskState(task.TaskID, firstRunner, dashboardProgress), model.ErrSystemTaskLockLost)
+		var firstBucket model.DashboardRebuiltQuotaData
+		require.NoError(t, model.DB.Where("created_at = ?", firstHour).Take(&firstBucket).Error)
+		duplicate, created, err := StartHistoryRebuild(t.Context(), request)
 		require.NoError(t, err)
-		require.True(t, acquired)
-		historyRebuildHandler{dashboard: &dashboardTokenBackfillHandler{}}.Run(t.Context(), claimed, runner)
+		assert.False(t, created)
+		assert.Equal(t, task.TaskID, duplicate.TaskID)
+
+		const secondRunner = "dbqa-history-second-window"
+		secondHandler := historyRebuildHandler{dashboard: &dashboardTokenBackfillHandler{}}
+		secondHandler.runWithLoadGuard(t.Context(), claim(secondRunner), secondRunner, func(context.Context) (func(context.Context) string, string) {
+			return func(ctx context.Context) string {
+				var rebuilt int64
+				require.NoError(t, model.LOG_DB.WithContext(ctx).Model(&model.ReconciliationDailySummary{}).
+					Where("day_start = ? AND token_total IS NOT NULL", firstHour).Count(&rebuilt).Error)
+				if rebuilt != 0 {
+					return "outside_quiet_window"
+				}
+				return ""
+			}, ""
+		})
+		reconciliationProgress := readDeferredProgress()
+		assert.Equal(t, "reconciliation", reconciliationProgress.Phase)
+		assert.Equal(t, dashboardProgress.LogHighWater, reconciliationProgress.LogHighWater)
+		assert.True(t, reconciliationProgress.Dashboard.Completed)
+		assert.Equal(t, 3, reconciliationProgress.Dashboard.RebuiltHours)
+		assert.Equal(t, request.EndDate, reconciliationProgress.Reconciliation.NextStartDate)
+		assert.Equal(t, 1, reconciliationProgress.Reconciliation.RebuiltDays)
+
+		const finalRunner = "dbqa-history-third-window"
+		finalHandler := historyRebuildHandler{dashboard: &dashboardTokenBackfillHandler{}}
+		finalHandler.runWithLoadGuard(t.Context(), claim(finalRunner), finalRunner, func(context.Context) (func(context.Context) string, string) {
+			return func(context.Context) string { return "" }, ""
+		})
 		finished, err := model.GetSystemTaskByTaskID(task.TaskID)
 		require.NoError(t, err)
 		require.Equal(t, model.SystemTaskStatusSucceeded, finished.Status, "%s: %s", finished.Error, finished.Result)
-		require.Equal(t, runner, finished.LockedBy)
+		assert.Equal(t, finalRunner, finished.LockedBy)
 		var progress historyRebuildProgress
 		require.NoError(t, common.UnmarshalJsonStr(finished.Result, &progress))
-		require.True(t, progress.Dashboard.Completed)
-		require.True(t, progress.Reconciliation.Completed)
+		assert.Equal(t, "completed", progress.Phase)
+		assert.Equal(t, dashboardProgress.LogHighWater, progress.LogHighWater)
+		assert.True(t, progress.Dashboard.Completed)
+		assert.True(t, progress.Reconciliation.Completed)
+		assert.Equal(t, 2, progress.Reconciliation.RebuiltDays)
+		var finalFirstBucket model.DashboardRebuiltQuotaData
+		require.NoError(t, model.DB.Where("created_at = ?", firstHour).Take(&finalFirstBucket).Error)
+		assert.Equal(t, firstBucket.ID, finalFirstBucket.ID, "the first committed hour must not be replaced after reopening")
 
-		rows, err := model.GetQuotaDataByUserId(101, filter.StartTimestamp, filter.EndTimestamp-1)
+		rows, err := model.GetAllQuotaDates(filter.StartTimestamp, filter.EndTimestamp-1, "")
 		require.NoError(t, err)
-		require.Len(t, rows, 2)
-		require.EqualValues(t, 260, rows[0].TokenUsed+rows[1].TokenUsed)
-		require.EqualValues(t, 300, rows[0].Quota+rows[1].Quota)
-		after := assertPageTotals(t, filter, 300, 20)
-		require.Len(t, after.Items, 1)
-		require.Equal(t, before.Items[0].LogCount, after.Items[0].LogCount)
-		require.NotNil(t, after.Items[0].TokenTotal)
-		require.EqualValues(t, 260, *after.Items[0].TokenTotal)
+		require.Len(t, rows, 3)
+		assert.EqualValues(t, 260, rows[0].TokenUsed+rows[1].TokenUsed+rows[2].TokenUsed)
+		assert.EqualValues(t, 600, rows[0].Quota+rows[1].Quota+rows[2].Quota)
+		after := assertPageTotals(t, filter, 600, 20)
+		require.Len(t, after.Items, 2)
+		for index, item := range after.Items {
+			assert.Equal(t, before.Items[index].LogCount, item.LogCount)
+			require.NotNil(t, item.TokenTotal)
+		}
+		assert.EqualValues(t, 260, *after.Items[0].TokenTotal+*after.Items[1].TokenTotal)
 	})
 
 	t.Run("day month filters pagination and empty totals", func(t *testing.T) {
