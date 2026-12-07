@@ -319,8 +319,27 @@ it('exports anomaly metadata across log types for admins', async () => {
       protocol: 'openai',
       issue_code: 'missing_fields',
       affected_fields: ['prompt_tokens', 'completion_tokens'],
+      metrics: {
+        http_started_at_ms: 1759999998000,
+        http_finished_at_ms: 1760000000000,
+        http_duration_ms: 2000,
+        http_status_code: 500,
+        use_time_seconds: 1,
+        first_response_ms: 0,
+        prompt_tokens: 12,
+        completion_tokens: 0,
+        cache_read_tokens: 0,
+        quota: 8,
+        usage_estimated: false,
+      },
     },
-    { success: true, data: { count: 1 } },
+    {
+      created_at: 1759999999,
+      id: 2,
+      kind: 'stream',
+      request_id: 'legacy',
+    },
+    { success: true, data: { count: 2 } },
   ])
   const range = recentRange()
   renderExport({
@@ -363,8 +382,20 @@ it('exports anomaly metadata across log types for admins', async () => {
   const csv = await createObjectURL.mock.calls[0][0].text()
   const rows = csv.trimEnd().split('\r\n')
   expect(rows).toEqual([
-    '"Time (UTC)","Model","Channel","Request ID","Upstream Request ID","Upstream Request ID Source","Other Request IDs","Attempt","Type","Status Code","Upstream Status Code","Client Status Code","Gateway Error Code","End Reason","Protocol","Issue code","Affected fields"',
-    `"${new Date(1760000000 * 1000).toISOString()}","glm-5.3-flash","#12","gateway-1","upstream-2","response.request_id","X-Request-Id=proxy-3","2","usage","500","200","500","bad_response_body","handler_stop","openai","missing_fields","prompt_tokens, completion_tokens"`,
+    '"Time (UTC)","Model","Channel","Request ID","Upstream Request ID","Upstream Request ID Source","Other Request IDs","Attempt","Type","Status Code","Upstream Status Code","Client Status Code","Gateway Error Code","End Reason","Protocol","Issue code","Affected fields","HTTP Start (UTC)","HTTP End (UTC)","HTTP Duration (ms)","Final HTTP Status Code","Usage Log Duration (s)","First Response (ms)","Input Tokens","Output Tokens","Cache Read","Cache Write","Quota","Usage Estimated"',
+    `"${new Date(1760000000 * 1000).toISOString()}","glm-5.3-flash","#12","gateway-1","upstream-2","response.request_id","X-Request-Id=proxy-3","2","usage","500","200","500","bad_response_body","handler_stop","openai","missing_fields","prompt_tokens, completion_tokens","2025-10-09T08:53:18.000Z","2025-10-09T08:53:20.000Z","2000","500","1","0","12","0","0","","8","No"`,
+    [
+      `"${new Date(1759999999 * 1000).toISOString()}"`,
+      '""',
+      '""',
+      '"legacy"',
+      '""',
+      '""',
+      '""',
+      '""',
+      '"stream"',
+      ...Array.from({ length: 20 }, () => '""'),
+    ].join(','),
   ])
 })
 

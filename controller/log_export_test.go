@@ -17,8 +17,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -93,6 +96,189 @@ func useLogExportDatabases(t *testing.T, mainDB *gorm.DB, logDB *gorm.DB, mainTy
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
 	})
+}
+
+// Exercise the access logger, relay-attempt lifecycle, normal log writer, and
+// existing time-window export with both legacy and enriched rows on real DBs.
+func TestRelayAnomalyMetricsExportDatabaseMatrix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousConsume, previousError := common.LogConsumeEnabled, constant.ErrorLogEnabled
+	previousDataExport, previousWriter := common.DataExportEnabled, gin.DefaultWriter
+	common.LogConsumeEnabled, constant.ErrorLogEnabled, common.DataExportEnabled = true, true, false
+	t.Cleanup(func() {
+		common.LogConsumeEnabled, constant.ErrorLogEnabled = previousConsume, previousError
+		common.DataExportEnabled, gin.DefaultWriter = previousDataExport, previousWriter
+	})
+	t.Setenv("RELAY_ANOMALY_CAPTURE_ENABLED", "true")
+	for _, tc := range []struct {
+		kind, env string
+		typ       common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite},
+		{"mysql", "AUDIT_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "AUDIT_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			dsn := os.Getenv(tc.env)
+			if tc.env != "" && dsn == "" {
+				t.Skip(tc.env + " is not configured")
+			}
+			db, _ := newAuditTestDatabase(t, tc.kind, dsn)
+			useLogExportDatabases(t, db, db, tc.typ, tc.typ)
+			var version string
+			versionSQL := "SELECT version()"
+			if tc.kind == "sqlite" {
+				versionSQL = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(versionSQL).Scan(&version).Error)
+			t.Logf("log database: %s %s", tc.kind, version)
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}, &model.RelayAnomaly{}))
+			require.True(t, db.Migrator().HasColumn(&model.RelayAnomaly{}, "metrics"))
+			// The prior schema is identical apart from this new nullable column.
+			require.NoError(t, db.Exec("ALTER TABLE relay_anomalies DROP COLUMN metrics").Error)
+			now := time.Now().Unix()
+			legacyRow := model.RelayAnomaly{CreatedAt: now, RequestID: "legacy", Attempt: 1, Kind: "stream"}
+			require.NoError(t, db.Omit("Metrics").Create(&legacyRow).Error)
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&model.RelayAnomaly{}))
+			}
+			// Old writers still work after an additive migration.
+			require.NoError(t, db.Omit("Metrics").Create(&model.RelayAnomaly{CreatedAt: now, RequestID: "old-writer", Attempt: 1, Kind: "stream"}).Error)
+			require.NoError(t, db.Create(&model.User{Id: 7, Username: "metrics-owner", Group: "default"}).Error)
+
+			var access bytes.Buffer
+			gin.DefaultWriter = &access
+			router := gin.New()
+			middleware.SetUpLogger(router)
+			router.POST("/v1/messages/:mode", func(c *gin.Context) {
+				mode := c.Param("mode")
+				c.Set(common.RequestIdKey, mode)
+				c.Set("original_model", "test-model")
+				defer service.BeginRelayAnomalyCapture(c)()
+				service.AdvanceRelayAnomalyAttempt(c)
+
+				if mode == "retry" {
+					upstream := &http.Response{
+						StatusCode: 502,
+						Header:     http.Header{"X-Request-Id": {"provider-failed"}},
+						Body:       http.NoBody,
+					}
+					service.CaptureUpstreamRequestID(c, upstream.Header)
+					service.CaptureRelayUpstreamResponse(c, upstream)
+					service.ProcessChannelError(c, types.ChannelError{ChannelId: 15},
+						types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway), nil)
+					service.AdvanceRelayAnomalyAttempt(c)
+					service.ResetUpstreamRequestID(c)
+				}
+
+				c.Set("channel_id", 16)
+				other := model.NewLogOther()
+				other.SetPublic("frt", float64(19))
+				other.SetPublic("cache_tokens", 0)
+				other.SetPublic("usage_estimated", mode == "cancel")
+				model.RecordConsumeLog(c, 7, model.RecordConsumeLogParams{
+					ChannelId: 16, PromptTokens: 21, CompletionTokens: 0, Quota: 9,
+					UseTimeSeconds: 2, ModelName: "test-model", Other: other, IsStream: mode != "normal",
+				})
+				info := &relaycommon.RelayInfo{IsStream: mode != "normal"}
+				if mode != "normal" {
+					info.StreamStatus = relaycommon.NewStreamStatus()
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, context.Canceled)
+				}
+				service.RecordRelaySuccessfulAnomaly(c, info)
+				c.String(http.StatusOK, "response")
+			})
+			for _, mode := range []string{"normal", "cancel", "retry"} {
+				recorder := httptest.NewRecorder()
+				router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages/"+mode, nil))
+				require.Equal(t, http.StatusOK, recorder.Code)
+				require.Equal(t, "response", recorder.Body.String())
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, service.FlushRelayAnomalyWrites(ctx))
+			var consumes []model.Log
+			require.NoError(t, db.Where("type = ?", model.LogTypeConsume).Order("id").Find(&consumes).Error)
+			require.Len(t, consumes, 3)
+			for _, row := range consumes {
+				assert.Equal(t, 21, row.PromptTokens)
+				assert.Zero(t, row.CompletionTokens)
+				assert.Equal(t, 9, row.Quota)
+				assert.Equal(t, 2, row.UseTime)
+			}
+
+			query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-60, now+60)
+			lines := callLogHandler(t, ExportRelayAnomalies, 7, common.RoleAdminUser, query)
+			require.Len(t, lines, 6) // two old rows, cancel, two retry attempts, footer
+			var count int
+			for _, row := range lines[:len(lines)-1] {
+				assert.NotContains(t, row, "payload")
+				requestID := row["request_id"].(string)
+				switch requestID {
+				case "legacy", "old-writer":
+					assert.NotContains(t, row, "metrics")
+				case "cancel", "retry":
+					count++
+					metrics, ok := row["metrics"].(map[string]any)
+					require.True(t, ok)
+					var accessDuration time.Duration
+					for line := range strings.SplitSeq(access.String(), "\n") {
+						columns := strings.Split(line, "|")
+						if len(columns) >= 5 && strings.TrimSpace(columns[2]) == requestID {
+							duration, err := time.ParseDuration(strings.TrimSpace(columns[4]))
+							accessDuration = duration
+							require.NoError(t, err)
+							break
+						}
+					}
+					require.NotZero(t, accessDuration)
+					assert.EqualValues(t, accessDuration.Milliseconds(), metrics["http_duration_ms"])
+					assert.EqualValues(t, 200, metrics["http_status_code"])
+					start, started := metrics["http_started_at_ms"].(float64)
+					finish, finished := metrics["http_finished_at_ms"].(float64)
+					require.True(t, started && finished)
+					assert.GreaterOrEqual(t, finish, start)
+					if requestID == "retry" && row["attempt"] == float64(1) {
+						assert.Equal(t, "provider-failed", row["upstream_request_id"])
+						assert.EqualValues(t, 502, row["upstream_status_code"])
+						assert.NotContains(t, metrics, "prompt_tokens")
+						assert.NotContains(t, metrics, "usage_estimated")
+						continue
+					}
+					assert.Equal(t, "client_gone", row["stream_end_reason"])
+					assert.EqualValues(t, 200, row["client_status_code"])
+					assert.EqualValues(t, 2, metrics["use_time_seconds"])
+					assert.EqualValues(t, 19, metrics["first_response_ms"])
+					assert.EqualValues(t, 21, metrics["prompt_tokens"])
+					assert.Equal(t, float64(0), metrics["completion_tokens"])
+					assert.Equal(t, float64(0), metrics["cache_read_tokens"])
+					assert.EqualValues(t, 9, metrics["quota"])
+					assert.Equal(t, requestID == "cancel", metrics["usage_estimated"])
+				default:
+					t.Fatalf("unexpected anomaly for %s", requestID)
+				}
+			}
+			assert.Equal(t, 3, count)
+
+			// Even when a node starts writing before the new column exists,
+			// the best-effort anomaly insert must not affect the HTTP result
+			// or the already-produced ordinary consume record.
+			require.NoError(t, db.Exec("ALTER TABLE relay_anomalies DROP COLUMN metrics").Error)
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages/missing-schema", nil))
+			require.Equal(t, http.StatusOK, recorder.Code)
+			assert.Equal(t, "response", recorder.Body.String())
+			require.NoError(t, service.FlushRelayAnomalyWrites(ctx))
+			var ordinary model.Log
+			require.NoError(t, db.Where("request_id = ? AND type = ?", "missing-schema", model.LogTypeConsume).Take(&ordinary).Error)
+			assert.Equal(t, 9, ordinary.Quota)
+			assert.Equal(t, 21, ordinary.PromptTokens)
+			var failedInserts int64
+			require.NoError(t, db.Model(&model.RelayAnomaly{}).Where("request_id = ?", "missing-schema").Count(&failedInserts).Error)
+			assert.Zero(t, failedInserts)
+		})
+	}
 }
 
 func TestLogExportDatabaseMatrix(t *testing.T) {

@@ -276,6 +276,18 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 	}
 }
 
+// observeRelayAnomalyLog passes the already-built record to the current
+// attempt. It does not insert, query, or calculate any usage.
+func observeRelayAnomalyLog(c *gin.Context, log *Log) {
+	value, exists := c.Get(RelayAnomalyLogObserverKey)
+	if !exists {
+		return
+	}
+	if observer, ok := value.(interface{ ObserveRelayAnomalyLog(*Log) }); ok {
+		observer.ObserveRelayAnomalyLog(log)
+	}
+}
+
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other *LogOther) {
 	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
@@ -320,6 +332,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
+	observeRelayAnomalyLog(c, log)
 }
 
 type RecordConsumeLogParams struct {
@@ -409,6 +422,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			NodeName:          common.NodeName,
 		})
 	}
+	observeRelayAnomalyLog(c, log)
 }
 
 type RecordTaskBillingLogParams struct {

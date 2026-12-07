@@ -15,9 +15,11 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
-const relayAnomalyCaptureKey = "relay_anomaly_capture"
+const relayAnomalyCaptureKey = model.RelayAnomalyLogObserverKey
+const relayAnomalyAccessTimingKey = "relay_anomaly_access_timing"
 const relayEvidenceLimit = 32 << 10
 
 type relayEvidenceBuffer struct {
@@ -112,6 +114,9 @@ type relayAnomalyState struct {
 	responseBuffer   *relayEvidenceBuffer
 	anomalyFrame     atomic.Pointer[relayAnomalyFrame]
 	row              *model.RelayAnomaly
+	log              *model.Log
+	pending          []*model.RelayAnomaly
+	waitForAccessLog bool
 }
 
 type relayAnomalyFrame struct {
@@ -140,6 +145,48 @@ func relayAnomalyCapture(c *gin.Context) *relayAnomalyState {
 	return state
 }
 
+// EnableRelayAnomalyAccessTiming registers that this router runs the Gin
+// access logger. Controllers invoked without it still persist their evidence.
+func EnableRelayAnomalyAccessTiming(c *gin.Context) {
+	c.Set(relayAnomalyAccessTimingKey, true)
+}
+
+// FinishRelayAnomalyAccessLog uses the very same endpoints and monotonic
+// elapsed time as the Gin access log. No DB operations run here.
+func FinishRelayAnomalyAccessLog(param gin.LogFormatterParams) {
+	state, _ := param.Keys[relayAnomalyCaptureKey].(*relayAnomalyState)
+	if state == nil || len(state.pending) == 0 {
+		return
+	}
+	start := param.TimeStamp.Add(-param.Latency).UnixMilli()
+	end := param.TimeStamp.UnixMilli()
+	elapsed := param.Latency.Milliseconds()
+	status := param.StatusCode
+	for _, row := range state.pending {
+		if row.Metrics == nil {
+			row.Metrics = &model.RelayAnomalyMetrics{}
+		}
+		row.Metrics.HTTPStartedAtMS = &start
+		row.Metrics.HTTPFinishedAtMS = &end
+		row.Metrics.HTTPDurationMS = &elapsed
+		row.Metrics.HTTPStatusCode = &status
+	}
+	state.enqueuePending()
+}
+
+// FlushRelayAnomaliesWithoutAccessTiming preserves staged evidence if the
+// access formatter is bypassed (for example when a panic unwinds to recovery).
+func FlushRelayAnomaliesWithoutAccessTiming(c *gin.Context) {
+	if state := relayAnomalyCapture(c); state != nil {
+		state.enqueuePending()
+	}
+}
+
+// ObserveRelayAnomalyLog retains only the existing log of the current attempt.
+func (state *relayAnomalyState) ObserveRelayAnomalyLog(log *model.Log) {
+	state.log = log
+}
+
 // BeginRelayAnomalyCapture is deferred before the relay's response formatter,
 // so the final actual status and error response are available to the recorder.
 func BeginRelayAnomalyCapture(c *gin.Context) func() {
@@ -148,19 +195,22 @@ func BeginRelayAnomalyCapture(c *gin.Context) func() {
 		return func() {}
 	}
 	writer := &relayEvidenceWriter{ResponseWriter: c.Writer, buffer: &relayEvidenceBuffer{}}
-	state := &relayAnomalyState{writer: writer}
+	state := &relayAnomalyState{writer: writer, waitForAccessLog: c.GetBool(relayAnomalyAccessTimingKey)}
 	c.Set(relayAnomalyCaptureKey, state)
 	c.Writer = writer
 	return func() {
 		defer func() { c.Writer = writer.ResponseWriter }()
 		defer state.closeOutboundBody()
-		if state.row == nil {
-			return
+		if state.row != nil {
+			if writer.Written() {
+				state.row.ClientStatusCode = writer.Status()
+			}
+			state.stage(c, writer.Written() && !state.previousWrote)
 		}
-		if writer.Written() {
-			state.row.ClientStatusCode = writer.Status()
+		state.log = nil
+		if !state.waitForAccessLog {
+			state.enqueuePending()
 		}
-		state.submit(c, writer.Written() && !state.previousWrote)
 	}
 }
 
@@ -173,8 +223,9 @@ func AdvanceRelayAnomalyAttempt(c *gin.Context) {
 	}
 	state.attempt++
 	if state.row != nil {
-		state.submit(c, false)
+		state.stage(c, false)
 	}
+	state.log = nil
 	state.closeOutboundBody()
 	state.previousWrote = state.writer.Written()
 	state.row = nil
@@ -342,22 +393,68 @@ func FlushRelayAnomalyWrites(ctx context.Context) error {
 	}
 }
 
-func (state *relayAnomalyState) submit(c *gin.Context, includeClientResponse bool) {
-	// If the worker is saturated, avoid building a diagnostic package the
-	// queue cannot accept. The nonblocking send also covers concurrent submitters.
-	if len(relayAnomalyWrites) == cap(relayAnomalyWrites) {
+func (state *relayAnomalyState) stage(c *gin.Context, includeClientResponse bool) {
+	// A retry replaces its predecessor's evidence. Snapshot it now, but
+	// hold the bounded rows until the HTTP handler has finished.
+	if len(state.pending) >= cap(relayAnomalyWrites) || len(relayAnomalyWrites) == cap(relayAnomalyWrites) {
 		logger.LogWarn(c, "relay anomaly queue full for request %s", state.row.RequestID)
 		return
 	}
 	row := state.row
 	payload := newRelayAnomalyPayload(c, state, includeClientResponse)
 	row.Payload, _ = common.Marshal(payload)
-	startRelayAnomalyWriter()
-	select {
-	case relayAnomalyWrites <- relayAnomalyWrite{row: row}:
-	default:
-		logger.LogWarn(c, "relay anomaly queue full for request %s", row.RequestID)
+	if log := state.log; log != nil && log.RequestId == row.RequestID && log.ChannelId == row.ChannelID {
+		row.Metrics = relayAnomalyMetricsFromLog(log)
 	}
+	state.pending = append(state.pending, row)
+}
+
+func relayAnomalyMetricsFromLog(log *model.Log) *model.RelayAnomalyMetrics {
+	useTime := log.UseTime
+	metrics := &model.RelayAnomalyMetrics{UseTimeSeconds: &useTime}
+	if frt := gjson.Get(log.Other, "frt"); frt.Type == gjson.Number && frt.Int() >= 0 {
+		value := frt.Int()
+		metrics.FirstResponseMS = &value
+	}
+	if log.Type != model.LogTypeConsume {
+		return metrics
+	}
+	prompt, completion, quota := log.PromptTokens, log.CompletionTokens, log.Quota
+	metrics.PromptTokens = &prompt
+	metrics.CompletionTokens = &completion
+	metrics.Quota = &quota
+	if cache := gjson.Get(log.Other, "cache_tokens"); cache.Type == gjson.Number {
+		value := cache.Int()
+		metrics.CacheReadTokens = &value
+	}
+	if cache := gjson.Get(log.Other, "cache_write_tokens"); cache.Type == gjson.Number {
+		value := cache.Int()
+		metrics.CacheWriteTokens = &value
+	}
+	estimated := gjson.Get(log.Other, "usage_estimated")
+	if estimated.Type == gjson.True || estimated.Type == gjson.False {
+		value := estimated.Bool()
+		metrics.UsageEstimated = &value
+	} else if gjson.Get(log.Other, "admin_info.local_count_tokens").Type == gjson.True {
+		value := true
+		metrics.UsageEstimated = &value
+	}
+	return metrics
+}
+
+func (state *relayAnomalyState) enqueuePending() {
+	if len(state.pending) == 0 {
+		return
+	}
+	startRelayAnomalyWriter()
+	for _, row := range state.pending {
+		select {
+		case relayAnomalyWrites <- relayAnomalyWrite{row: row}:
+		default:
+			logger.LogWarn(context.Background(), "relay anomaly queue full for request %s", row.RequestID)
+		}
+	}
+	state.pending = nil
 }
 
 func relayEvidenceBinary(headers http.Header) bool {

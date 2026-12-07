@@ -15,6 +15,26 @@ type RelayAnomalyRequestID struct {
 	Source string `json:"source"`
 }
 
+// RelayAnomalyMetrics contains only observed, export-safe timings and finalized
+// consume-log values. Pointers keep an observed zero distinct from missing data.
+type RelayAnomalyMetrics struct {
+	HTTPStartedAtMS  *int64 `json:"http_started_at_ms,omitempty"`
+	HTTPFinishedAtMS *int64 `json:"http_finished_at_ms,omitempty"`
+	HTTPDurationMS   *int64 `json:"http_duration_ms,omitempty"`
+	HTTPStatusCode   *int   `json:"http_status_code,omitempty"`
+	UseTimeSeconds   *int   `json:"use_time_seconds,omitempty"`
+	FirstResponseMS  *int64 `json:"first_response_ms,omitempty"`
+	PromptTokens     *int   `json:"prompt_tokens,omitempty"`
+	CompletionTokens *int   `json:"completion_tokens,omitempty"`
+	CacheReadTokens  *int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens *int64 `json:"cache_write_tokens,omitempty"`
+	Quota            *int   `json:"quota,omitempty"`
+	UsageEstimated   *bool  `json:"usage_estimated,omitempty"`
+}
+
+// RelayAnomalyLogObserverKey is set only for relays with anomaly capture enabled.
+const RelayAnomalyLogObserverKey = "relay_anomaly_capture"
+
 // RelayAnomaly is written once for a failed or anomalous relay attempt.
 // Payload is withheld by metadata queries and is only used by root detail reads.
 type RelayAnomaly struct {
@@ -40,6 +60,7 @@ type RelayAnomaly struct {
 	UsageIssueCode          string                  `json:"issue_code,omitempty" gorm:"size:64"`
 	UsageFields             []string                `json:"affected_fields,omitempty" gorm:"serializer:json"`
 	StreamEndReason         string                  `json:"stream_end_reason,omitempty" gorm:"size:32"`
+	Metrics                 *RelayAnomalyMetrics    `json:"metrics,omitempty" gorm:"serializer:json"`
 	Payload                 common.RawMessage       `json:"payload,omitempty" gorm:"serializer:json"`
 }
 

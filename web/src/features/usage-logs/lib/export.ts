@@ -117,16 +117,36 @@ export function getAnomalyCsvHeader(t: Translate): string[] {
     t('Protocol'),
     t('Issue code'),
     t('Affected fields'),
+    t('HTTP Start (UTC)'),
+    t('HTTP End (UTC)'),
+    t('HTTP Duration (ms)'),
+    t('Final HTTP Status Code'),
+    t('Usage Log Duration (s)'),
+    t('First Response (ms)'),
+    t('Input Tokens'),
+    t('Output Tokens'),
+    t('Cache Read'),
+    t('Cache Write'),
+    t('Quota'),
+    t('Usage Estimated'),
   ]
 }
 
-export function getAnomalyCsvRow(log: AnomalyLogRecord): string[] | null {
+function utcTimestamp(milliseconds: number | undefined): string {
+  const date = new Date(milliseconds ?? Number.NaN)
+  return Number.isFinite(date.getTime()) ? date.toISOString() : ''
+}
+
+export function getAnomalyCsvRow(
+  log: AnomalyLogRecord,
+  t: Translate
+): string[] | null {
   if (!Number.isSafeInteger(log.id) || !log.request_id || !log.kind) {
     return null
   }
-  const timestamp = new Date(log.created_at * 1000)
+  const metrics = log.metrics
   return [
-    Number.isFinite(timestamp.getTime()) ? timestamp.toISOString() : '',
+    utcTimestamp(log.created_at * 1000),
     log.model_name ?? '',
     log.channel_id ? `#${log.channel_id}` : '',
     log.request_id ?? '',
@@ -145,6 +165,20 @@ export function getAnomalyCsvRow(log: AnomalyLogRecord): string[] | null {
     log.protocol ?? '',
     log.issue_code ?? '',
     log.affected_fields?.join(', ') ?? '',
+    utcTimestamp(metrics?.http_started_at_ms),
+    utcTimestamp(metrics?.http_finished_at_ms),
+    String(metrics?.http_duration_ms ?? ''),
+    String(metrics?.http_status_code ?? ''),
+    String(metrics?.use_time_seconds ?? ''),
+    String(metrics?.first_response_ms ?? ''),
+    String(metrics?.prompt_tokens ?? ''),
+    String(metrics?.completion_tokens ?? ''),
+    String(metrics?.cache_read_tokens ?? ''),
+    String(metrics?.cache_write_tokens ?? ''),
+    String(metrics?.quota ?? ''),
+    metrics?.usage_estimated == null
+      ? ''
+      : t(metrics.usage_estimated ? 'Yes' : 'No'),
   ]
 }
 

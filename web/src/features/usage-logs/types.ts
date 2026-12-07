@@ -480,6 +480,20 @@ export interface AnomalyLogRecord {
   protocol?: string
   issue_code?: string
   affected_fields?: string[]
+  metrics?: {
+    http_started_at_ms?: number
+    http_finished_at_ms?: number
+    http_duration_ms?: number
+    http_status_code?: number
+    use_time_seconds?: number
+    first_response_ms?: number
+    prompt_tokens?: number
+    completion_tokens?: number
+    cache_read_tokens?: number
+    cache_write_tokens?: number
+    quota?: number
+    usage_estimated?: boolean
+  } | null
 }
 
 export interface CapturedMessage {

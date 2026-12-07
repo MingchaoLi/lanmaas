@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -19,7 +20,8 @@ func RouteTag(tag string) gin.HandlerFunc {
 
 func SetUpLogger(server *gin.Engine) {
 	server.Use(redactTaskArtifactAccessQuery())
-	server.Use(gin.LoggerWithFormatter(func(param gin.LogFormatterParams) string {
+	accessLogger := gin.LoggerWithFormatter(func(param gin.LogFormatterParams) string {
+		service.FinishRelayAnomalyAccessLog(param)
 		var requestID string
 		if param.Keys != nil {
 			requestID, _ = param.Keys[common.RequestIdKey].(string)
@@ -44,5 +46,10 @@ func SetUpLogger(server *gin.Engine) {
 			param.Method,
 			path,
 		)
-	}))
+	})
+	server.Use(func(c *gin.Context) {
+		service.EnableRelayAnomalyAccessTiming(c)
+		defer service.FlushRelayAnomaliesWithoutAccessTiming(c)
+		accessLogger(c)
+	})
 }

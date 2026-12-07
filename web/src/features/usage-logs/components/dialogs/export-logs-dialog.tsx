@@ -154,7 +154,7 @@ export function ExportLogsDialog() {
         ? await exportAnomalyLogs(params, {
             signal: controller.signal,
             onLog: (log) => {
-              const cells = getAnomalyCsvRow(log)
+              const cells = getAnomalyCsvRow(log, t)
               if (!cells) throw new Error(t('Failed to export logs'))
               appendRow(cells)
             },
